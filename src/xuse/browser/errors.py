@@ -34,7 +34,7 @@ _REASONS = frozenset({
     "unsupported_dom", "invalid_input", "tweet_not_found", "outcome_unknown",
     "read_failed", "media_invalid", "community_unverified",
     "account_locked", "session_expired", "conversation_mismatch", "recipient_mismatch",
-    "send_disabled", "composer_not_empty", "send_unconfirmed", "unlock_failed",
+    "send_disabled", "composer_not_empty", "send_unconfirmed", "unlock_failed", "pin_rejected",
     "recipient_blocked", "recipient_unverified", "profile_mismatch",
     "stale_review", "ownership_unverified", "feature_unavailable",
     "acceptance_required", "chat_unavailable",

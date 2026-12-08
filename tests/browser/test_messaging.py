@@ -883,3 +883,101 @@ async def test_embed_error_sanitization_and_embed_testid_priority():
     browser = Browser(page)
     ordered = await browser._root_testids(limit=12)
     assert ordered[:3] == ["xchatEmbedLoadError", "xchatEmbedRoute", "xchatEmbedOverlays"]
+
+
+@pytest.mark.asyncio
+async def test_pin_container_four_digit_boxes_auto_submit_and_leave_pin_route():
+    page = Page()
+    page.url = "https://x.com/i/chat/pin/recovery"
+    inbox = Node("Your inbox is empty", visible=False)
+    forgot = Node("Forgot PIN?", {"role": "button", "data-testid": "pin-forgot-pin"})
+    digits = [Node(attrs={"type": "tel", "maxlength": "1"}) for _ in range(4)]
+    container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": digits})
+    page.children = {
+        '[data-testid="pin-code-input-container"]': [container],
+        '[data-testid="pin-forgot-pin"]': [forgot],
+        '[data-testid="DMInbox"]': [inbox],
+    }
+
+    async def fill_digit(node, value):
+        node.fill_calls.append(value)
+        node.value = value
+        if all(len(d.value) == 1 for d in digits):
+            assert "".join(d.value for d in digits) == "1234"
+            container.visible = False
+            for d in digits:
+                d.visible = False
+            inbox.visible = True
+            page.url = "https://x.com/i/chat"
+
+    for digit in digits:
+        digit.fill = lambda value, node=digit: fill_digit(node, value)
+
+    browser = Browser(page)
+    result = await browser.unlock_messages("1234")
+    assert result == {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
+    assert "1234" not in repr(result)
+    assert forgot.clicked == 0
+
+
+@pytest.mark.asyncio
+async def test_pin_container_single_input_submits_and_leaves_pin_route():
+    page = Page()
+    page.url = "https://x.com/i/chat/pin/recovery"
+    inbox = Node("Your inbox is empty", visible=False)
+    pin_input = Node(attrs={"type": "tel", "maxlength": "4", "data-testid": "pin-code-input"})
+    container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": [pin_input]})
+    forgot = Node("Forgot PIN?", {"role": "button", "data-testid": "pin-forgot-pin"})
+
+    def on_submit():
+        assert pin_input.value == "1234"
+        container.visible = False
+        pin_input.visible = False
+        inbox.visible = True
+        page.url = "https://x.com/i/chat"
+
+    submit = Node("Continue", {"role": "button"}, on_click=on_submit)
+    page.children = {
+        '[data-testid="pin-code-input-container"]': [container],
+        "button": [forgot, submit],
+        '[data-testid="DMInbox"]': [inbox],
+    }
+
+    browser = Browser(page)
+    result = await browser.unlock_messages("1234")
+    assert result == {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
+    assert "1234" not in repr(result)
+    assert submit.clicked == 1
+    assert forgot.clicked == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("box_count", [4, 1])
+async def test_pin_container_wrong_pin_returns_pin_rejected_and_clears(box_count):
+    page = Page()
+    page.url = "https://x.com/i/chat/pin/recovery"
+    error_node = Node("", {"role": "alert", "data-testid": "pin-error"}, visible=False)
+    inputs = [Node(attrs={"type": "tel", "maxlength": "1" if box_count == 4 else "4"}) for _ in range(box_count)]
+    container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": inputs})
+    page.children = {
+        '[data-testid="pin-code-input-container"]': [container],
+        '[data-testid="pin-error"]': [error_node],
+    }
+
+    async def fill_and_reject(node, value):
+        node.fill_calls.append(value)
+        node.value = value
+        if value != "" and ((box_count == 1 and len(node.value) == 4) or (box_count == 4 and all(len(i.value) == 1 for i in inputs))):
+            error_node.text = "Incorrect PIN. Please try again."
+            error_node.visible = True
+
+    for item in inputs:
+        item.fill = lambda value, node=item: fill_and_reject(node, value)
+
+    browser = Browser(page)
+    with pytest.raises(BrowserActionError) as exc:
+        await browser.unlock_messages("1234")
+    assert exc.value.reason == "pin_rejected"
+    assert "1234" not in str(exc.value)
+    assert exc.value.__suppress_context__ is True
+    assert all(item.value == "" for item in inputs)

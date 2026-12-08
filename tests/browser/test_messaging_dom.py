@@ -646,6 +646,155 @@ async def test_native_chat_unlock_inbox_search_and_repeated_thread_reads_preserv
     assert await app.page.locator("html").get_attribute("data-unlock-clicks") == "1"
 
 
+def pin_container_recovery_screen(
+    *,
+    variant="four_boxes",
+    submit_button=False,
+    valid=True,
+    error_text="Incorrect PIN. Please try again.",
+    spinner_before_leave=False,
+    wrong_focus=False,
+):
+    """Sanitized mirror of X's /i/chat/pin/recovery pin-code-input-container gate."""
+    if variant == "four_boxes":
+        inputs_html = "".join(
+            f'<input type="tel" inputmode="numeric" maxlength="1" data-testid="pin-digit-{index}">'
+            for index in range(4)
+        )
+    elif variant == "single_input":
+        inputs_html = '<input type="tel" inputmode="numeric" maxlength="4" data-testid="pin-code-input">'
+    elif variant == "single_input_password":
+        inputs_html = '<input type="password" inputmode="numeric" maxlength="4" autocomplete="one-time-code">'
+    else:
+        raise ValueError(f"Unknown variant: {variant}")
+    submit_html = '<button type="button" id="submit-pin">Continue</button>' if submit_button else ""
+    content = (
+        '<main><h1 data-testid="pin-title">Enter your PIN</h1>'
+        f'<div data-testid="pin-code-input-container">{inputs_html}</div>'
+        f'{submit_html}'
+        '<button type="button" data-testid="pin-forgot-pin" id="forgot">Forgot PIN?</button>'
+        '<p role="alert" data-testid="pin-error" id="error"></p></main>'
+    )
+    unlocked = '<main><section data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
+    return (
+        '<nav><a data-testid="AppTabBar_Home_Link" href="/home">Home</a>'
+        '<a data-testid="AppTabBar_DirectMessage_Link" href="/i/chat">Chat</a>'
+        '<button data-testid="AppTabBar_More_Menu">More</button></nav>'
+        '<input id="unrelated" aria-label="Search" value="Human search">'
+        '<div data-testid="xchatEmbedOverlays"></div>'
+        '<div data-testid="xchatEmbedRoute" id="embed"></div>'
+        '<div data-testid="BottomBar"></div>'
+        + f'''<script>
+      const shadow=document.querySelector('#embed').attachShadow({{mode:'open'}});
+      shadow.innerHTML={json.dumps(content)};
+      const inputs=[...shadow.querySelectorAll('[data-testid="pin-code-input-container"] input')];
+      document.documentElement.dataset.unlockClicks='0';
+      document.documentElement.dataset.forgotClicks='0';
+      shadow.querySelector('#forgot').onclick=()=>document.documentElement.dataset.forgotClicks='1';
+      let submitted=false;
+      function readPin(){{return inputs.map(node=>node.value).join('');}}
+      function handleSubmit(){{
+        if (submitted) return;
+        submitted=true;
+        document.documentElement.dataset.unlockClicks='1';
+        if ({str(valid).lower()} && readPin()==='1234') {{
+          if ({str(spinner_before_leave).lower()}) {{
+            shadow.innerHTML='<main><div role="progressbar">Unlocking</div></main>';
+            setTimeout(()=>{{shadow.innerHTML={json.dumps(unlocked)};history.replaceState(null,'','/i/chat');}},120);
+          }} else {{
+            setTimeout(()=>{{shadow.innerHTML={json.dumps(unlocked)};history.replaceState(null,'','/i/chat');}},80);
+          }}
+        }} else {{
+          shadow.querySelector('#error').textContent={json.dumps(error_text)};
+        }}
+      }}
+      if ({str(submit_button).lower()}) {{
+        shadow.querySelector('#submit-pin').onclick=handleSubmit;
+      }} else {{
+        for (const input of inputs) input.addEventListener('input',()=>{{
+          if ({str(wrong_focus).lower()}) document.querySelector('#unrelated').focus();
+          const complete=inputs.length===1 ? inputs[0].value.length===4 : inputs.every(node=>node.value.length===1);
+          if (complete) handleSubmit();
+        }});
+      }}
+      document.querySelector('#unrelated').focus();
+      </script>'''
+    )
+
+
+@pytest.mark.parametrize("variant,submit_button,spinner_before_leave,wrong_focus", [
+    ("four_boxes", False, False, False),
+    ("four_boxes", False, True, True),
+    ("four_boxes", True, False, False),
+    ("single_input", False, False, False),
+    ("single_input", True, False, False),
+    ("single_input_password", True, False, False),
+])
+async def test_native_pin_container_recovery_route_unlocks_and_loads_inbox(
+    app, variant, submit_button, spinner_before_leave, wrong_focus
+):
+    app.document(
+        "/i/chat/pin/recovery",
+        pin_container_recovery_screen(
+            variant=variant,
+            submit_button=submit_button,
+            spinner_before_leave=spinner_before_leave,
+            wrong_focus=wrong_focus,
+        ),
+    )
+    await app.page.goto("https://x.com/i/chat/pin/recovery")
+    result = await app.adapter.unlock_messages("1234")
+    assert result["success"] and result["status"] == "confirmed"
+    assert "1234" not in repr(result)
+    assert app.page.url == "https://x.com/i/chat"
+    assert (await app.adapter.get_inbox())["count"] == 1
+    assert await app.page.locator("html").get_attribute("data-unlock-clicks") == "1"
+    assert await app.page.locator("html").get_attribute("data-forgot-clicks") == "0"
+    assert await app.page.locator("#unrelated").input_value() == "Human search"
+
+
+async def test_native_pin_container_recovery_blocks_get_inbox_with_pin_required(app):
+    body = pin_container_recovery_screen(variant="four_boxes")
+    body += '<script>history.replaceState(null,"","/i/chat/pin/recovery?from=%2Fi%2Fchat");</script>'
+    app.document("/i/chat", body)
+    with pytest.raises(BrowserBlocked) as blocked:
+        await app.adapter.get_inbox()
+    assert blocked.value.reason == "pin_required"
+    result = await app.adapter.unlock_messages("1234")
+    assert result["success"] and result["status"] == "confirmed"
+    assert (await app.adapter.get_inbox())["count"] == 1
+
+
+@pytest.mark.parametrize("variant,submit_button,error_text", [
+    ("four_boxes", False, "Incorrect PIN. Please try again."),
+    ("four_boxes", True, "Wrong passcode"),
+    ("single_input", False, "Invalid PIN"),
+    ("single_input", True, "The PIN you entered is incorrect."),
+])
+async def test_native_pin_container_recovery_wrong_pin_returns_pin_rejected(
+    app, variant, submit_button, error_text
+):
+    app.document(
+        "/i/chat/pin/recovery",
+        pin_container_recovery_screen(
+            variant=variant,
+            submit_button=submit_button,
+            valid=False,
+            error_text=error_text,
+        ),
+    )
+    await app.page.goto("https://x.com/i/chat/pin/recovery")
+    with pytest.raises(BrowserActionError) as exc:
+        await app.adapter.unlock_messages("1234")
+    assert exc.value.reason == "pin_rejected"
+    assert "1234" not in str(exc.value)
+    assert exc.value.__suppress_context__ is True
+    assert await app.page.locator("html").get_attribute("data-unlock-clicks") == "1"
+    assert await app.page.locator("html").get_attribute("data-forgot-clicks") == "0"
+    assert await app.page.locator("#unrelated").input_value() == "Human search"
+    assert await app.page.locator('#embed input').evaluate_all("inputs=>inputs.every(input=>input.value==='')")
+
+
 async def test_native_already_unlocked_inbox_is_idempotent_with_observed_ready_state(app):
     app.document("/messages", '<main><div data-testid="DMInbox">Your inbox is empty</div></main>')
     result = await app.adapter.unlock_messages("1234")

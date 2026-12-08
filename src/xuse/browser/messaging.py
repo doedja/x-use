@@ -96,8 +96,19 @@ _PIN_SEGMENT = (
     'input[type="text"][inputmode="numeric"][maxlength="1"]'
     '[pattern="[0-9]*"][aria-label^="Digit "]'
 )
+_PIN_CONTAINER = '[data-testid="pin-code-input-container"]'
+_PIN_SUBMIT_NAME = re.compile(r"^(?:Unlock|Continue|Confirm|Next|Submit|Verify)$", re.I)
 _PASSCODE_PROMPT = re.compile(r"^Enter Passcode$", re.I)
 _PASSCODE_ERROR = re.compile(r"^(?:Incorrect|Invalid|Wrong) passcode(?:\.?|\. Try again\.?|, try again\.?)$", re.I)
+_PIN_REJECTED_ERROR = re.compile(
+    r"(?:(?:incorrect|invalid|wrong)\s+(?:pin|passcode|code)"
+    r"|(?:pin|passcode|code)\s+(?:you\s+entered\s+)?(?:is|was)\s+(?:incorrect|invalid|wrong)"
+    r"|(?:pin|passcode)\s+(?:doesn.t|does\s+not)\s+match)",
+    re.I,
+)
+_PIN_ERROR_TESTID = '[data-testid="pin-error"], [data-testid*="pin-error"]'
+_PIN_CONTAINER_NON_TEXT_TYPES = frozenset({"hidden", "submit", "button", "checkbox", "radio", "reset", "file"})
+_DIGIT_ARIA_PREFIX = re.compile(r"^Digit\s+\d+\b", re.I)
 _EMPTY_INBOX = re.compile(
     r"^(?:No messages(?: yet)?|Your inbox is empty|Welcome to your inbox!|"
     r"No conversations(?: yet)?|No results(?: found)?)$", re.I
@@ -1226,6 +1237,7 @@ class MessagingMixin:
         if (
             await self._visible(self.page.locator(_PIN_INPUT))
             or await self._visible(self.page.locator(_PIN_SEGMENT))
+            or await self._visible(self.page.locator(_PIN_CONTAINER))
             or (
                 self._on_passcode_recovery()
                 and await self._visible(self.page.get_by_text(_PASSCODE_PROMPT, exact=True))
@@ -2767,7 +2779,73 @@ class MessagingMixin:
 
     def _on_passcode_recovery(self) -> bool:
         current = urlsplit(self.page.url)
-        return current.scheme == "https" and current.netloc == "x.com" and current.path == "/i/chat/pin/recovery"
+        return current.scheme == "https" and current.netloc == "x.com" and current.path.rstrip("/") == "/i/chat/pin/recovery"
+
+    def _on_pin_route(self) -> bool:
+        current = urlsplit(self.page.url)
+        path = current.path.rstrip("/")
+        return current.scheme == "https" and current.netloc == "x.com" and (path == "/i/chat/pin" or path.startswith("/i/chat/pin/"))
+
+    async def _pin_container_fields(self, pin_length: int) -> tuple[bool, list[Any], bool]:
+        """Recognize input(s) inside [data-testid="pin-code-input-container"] on /i/chat/pin/recovery.
+
+        Returns (container_present, fields, segmented). Empty fields with
+        container_present=True means the container is still hydrating.
+        """
+        if not self._on_passcode_recovery():
+            return False, [], False
+        containers = await self._visible(self.page.locator(_PIN_CONTAINER))
+        if not containers:
+            return False, [], False
+        if len(containers) > 1:
+            raise await self._dom_error("unsupported_dom", "unlock_multiple_pin_containers", scope_count=len(containers))
+        raw_inputs = await self._visible(containers[0].locator("input"))
+        inputs = []
+        for node in raw_inputs:
+            input_type = (await node.get_attribute("type") or "text").lower()
+            if input_type not in _PIN_CONTAINER_NON_TEXT_TYPES:
+                inputs.append(node)
+        if not inputs:
+            return True, [], False
+        if len(inputs) == 1:
+            maxlength = await inputs[0].get_attribute("maxlength")
+            maxlength_stripped = maxlength.strip() if maxlength is not None else None
+            aria_label = (await inputs[0].get_attribute("aria-label") or "").strip()
+            if maxlength_stripped == "1" or _DIGIT_ARIA_PREFIX.match(aria_label):
+                return True, [], False
+            if maxlength_stripped is not None and maxlength_stripped.isdigit() and 1 < int(maxlength_stripped) < pin_length:
+                raise await self._dom_error("unsupported_dom", "unlock_pin_container_length_mismatch", pin_len_ok=False)
+            return True, inputs, False
+        if len(inputs) > pin_length:
+            raise await self._dom_error("unsupported_dom", "unlock_pin_container_input_mismatch", input_count=len(inputs))
+        if len(inputs) < pin_length or not self._on_passcode_recovery():
+            return True, [], False
+        return True, inputs, True
+
+    async def _pin_submit_buttons(self) -> list[Any]:
+        """Return visible submit controls for the PIN recovery form, never Forgot PIN."""
+        candidates = await self._visible(self.page.get_by_role("button", name=_PIN_SUBMIT_NAME))
+        if not candidates:
+            candidates = await self._visible(self.page.locator('button[type="submit"], input[type="submit"]'))
+        submit = []
+        for button in candidates:
+            testid = (await button.get_attribute("data-testid") or "").lower()
+            if "forgot" in testid or "reset" in testid:
+                continue
+            submit.append(button)
+        return submit
+
+    async def _pin_rejected_visible(self) -> bool:
+        """Detect an explicit wrong-PIN/passcode rejection message on the PIN route."""
+        if await self._visible(self.page.get_by_text(_PIN_REJECTED_ERROR)):
+            return True
+        for node in await self._visible(self.page.locator(_PIN_ERROR_TESTID)):
+            try:
+                if (await node.inner_text()).strip():
+                    return True
+            except Exception:
+                pass
+        return False
 
     async def _segmented_passcode_fields(self) -> list[Any]:
         """Recognize the observed existing-keys gate, including open shadow DOM."""
@@ -2806,6 +2884,7 @@ class MessagingMixin:
                 raise
         fields = []
         segmented = False
+        in_container = False
         deadline = asyncio.get_running_loop().time() + self.messaging_timeout_ms / 1000
         while not fields:
             try:
@@ -2813,46 +2892,76 @@ class MessagingMixin:
             except BrowserBlocked as exc:
                 if exc.reason != "pin_required":
                     raise
-            segments = await self._segmented_passcode_fields()
-            if segments:
-                standard_visible = bool(await self._visible(self.page.locator(_PIN_INPUT)))
-                if len(pin) != 4 or standard_visible:
-                    raise await self._dom_error("unsupported_dom", "unlock_segmented_pin_mismatch", pin_len_ok=len(pin) == 4, standard_visible=standard_visible)
-                fields = segments
-                segmented = True
+            container_present, container_fields, container_segmented = await self._pin_container_fields(len(pin))
+            if container_fields:
+                fields = container_fields
+                segmented = container_segmented
+                in_container = True
                 break
-            standard = await self._visible(self.page.locator(_PIN_INPUT))
-            gate_pending = (self._on_passcode_recovery()
-                            or bool(await self._visible(self.page.get_by_text(_PASSCODE_PROMPT, exact=True)))
-                            or bool(await self._visible(self.page.locator(_PIN_SEGMENT))))
-            if standard and (self._on_passcode_recovery() or await self._visible(self.page.locator(_PIN_SEGMENT))):
-                raise await self._dom_error("unsupported_dom", "unlock_ambiguous_pin_gate", on_recovery=self._on_passcode_recovery())
-            if len(standard) == 1:
-                fields = standard
-                break
-            if len(standard) > 1:
-                raise await self._dom_error("unsupported_dom", "unlock_multiple_pin_inputs", input_count=len(standard))
-            if not gate_pending and await self._visible(self.page.locator(_INBOX)):
-                # The inbox shell remains mounted behind the recovery gate.
-                # Require rendered rows or an explicit empty state, and keep
-                # waiting if its PIN prompt appears during these DOM reads.
-                ready = (await self._visible(self.page.locator(f"{_CONVERSATION_ROWS}, {_CONVERSATION_LINKS}"))
-                         or await self._visible(self.page.get_by_text(_EMPTY_INBOX, exact=True)))
-                if ready:
-                    try:
-                        await self._messaging_blocked()
-                    except BrowserBlocked as exc:
-                        if exc.reason != "pin_required":
-                            raise
-                    else:
-                        return {"success": True, "action": "unlock_messages", "status": "already_unlocked", "source": "browser_dom"}
+            if not container_present:
+                segments = await self._segmented_passcode_fields()
+                if segments:
+                    standard_visible = bool(await self._visible(self.page.locator(_PIN_INPUT)))
+                    if len(pin) != 4 or standard_visible:
+                        raise await self._dom_error("unsupported_dom", "unlock_segmented_pin_mismatch", pin_len_ok=len(pin) == 4, standard_visible=standard_visible)
+                    fields = segments
+                    segmented = True
+                    break
+                standard = await self._visible(self.page.locator(_PIN_INPUT))
+                gate_pending = (self._on_passcode_recovery()
+                                or bool(await self._visible(self.page.get_by_text(_PASSCODE_PROMPT, exact=True)))
+                                or bool(await self._visible(self.page.locator(_PIN_SEGMENT))))
+                if standard and (self._on_passcode_recovery() or await self._visible(self.page.locator(_PIN_SEGMENT))):
+                    raise await self._dom_error("unsupported_dom", "unlock_ambiguous_pin_gate", on_recovery=self._on_passcode_recovery())
+                if len(standard) == 1:
+                    fields = standard
+                    break
+                if len(standard) > 1:
+                    raise await self._dom_error("unsupported_dom", "unlock_multiple_pin_inputs", input_count=len(standard))
+                if not gate_pending and await self._visible(self.page.locator(_INBOX)):
+                    # The inbox shell remains mounted behind the recovery gate.
+                    # Require rendered rows or an explicit empty state, and keep
+                    # waiting if its PIN prompt appears during these DOM reads.
+                    ready = (await self._visible(self.page.locator(f"{_CONVERSATION_ROWS}, {_CONVERSATION_LINKS}"))
+                             or await self._visible(self.page.get_by_text(_EMPTY_INBOX, exact=True)))
+                    if ready:
+                        try:
+                            await self._messaging_blocked()
+                        except BrowserBlocked as exc:
+                            if exc.reason != "pin_required":
+                                raise
+                        else:
+                            return {"success": True, "action": "unlock_messages", "status": "already_unlocked", "source": "browser_dom"}
             if asyncio.get_running_loop().time() >= deadline:
                 raise await self._dom_error("unsupported_dom", "unlock_wait_gate_timeout", on_recovery=self._on_passcode_recovery())
             await asyncio.sleep(0.1)
         try:
             if any([not await field.is_enabled() for field in fields]):
                 raise BrowserActionError("unlock_failed")
-            if segmented:
+            had_prior_rejection = await self._pin_rejected_visible() if in_container else False
+            if in_container:
+                if segmented:
+                    for index, digit in enumerate(pin):
+                        try:
+                            await self.check_blocked()
+                        except BrowserBlocked as exc:
+                            if exc.reason != "pin_required":
+                                raise
+                        _, current_fields, is_seg = await self._pin_container_fields(len(pin))
+                        if not is_seg or len(current_fields) != len(pin):
+                            raise BrowserActionError("unlock_failed")
+                        await current_fields[index].fill(digit)
+                else:
+                    await fields[0].fill(pin)
+                if self._on_pin_route() and await self._visible(self.page.locator(_PIN_CONTAINER)):
+                    submit_buttons = await self._pin_submit_buttons()
+                    if len(submit_buttons) > 1:
+                        raise BrowserActionError("unlock_failed")
+                    if len(submit_buttons) == 1:
+                        if not await submit_buttons[0].is_enabled():
+                            raise BrowserActionError("unlock_failed")
+                        await submit_buttons[0].click()
+            elif segmented:
                 # The observed gate submits automatically after the fourth
                 # input. Address each numbered field directly despite focus
                 # changes, and never click Forgot passcode or retry a PIN.
@@ -2873,14 +2982,10 @@ class MessagingMixin:
                 if not await submit.is_enabled():
                     raise BrowserActionError("unlock_failed")
                 await submit.click()
-            deadline = asyncio.get_running_loop().time() + self.messaging_timeout_ms / 1000
+            started = asyncio.get_running_loop().time()
+            deadline = started + self.messaging_timeout_ms / 1000
+            stale_rejection_grace = min(1.0, (self.messaging_timeout_ms / 1000) / 2)
             while True:
-                prompt = await self._visible(self.page.get_by_text(_PASSCODE_PROMPT, exact=True)) if segmented else []
-                if not await self._visible(self.page.locator(f"{_PIN_INPUT}, {_PIN_SEGMENT}")) and not prompt:
-                    await self._wait_messaging_view()
-                    return {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
-                if await self._visible(self.page.get_by_text(_PASSCODE_ERROR, exact=True)):
-                    raise BrowserActionError("unlock_failed")
                 # Keep rate limits/login/challenges authoritative, allowing only
                 # the already known PIN gate while waiting for its dismissal.
                 try:
@@ -2888,11 +2993,34 @@ class MessagingMixin:
                 except BrowserBlocked as exc:
                     if exc.reason != "pin_required":
                         raise
+                if in_container:
+                    on_gate = self._on_pin_route() or bool(
+                        await self._visible(self.page.locator(f"{_PIN_CONTAINER}, {_PIN_INPUT}, {_PIN_SEGMENT}"))
+                    )
+                    if not on_gate:
+                        await self._wait_messaging_view()
+                        return {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
+                    rejected = await self._pin_rejected_visible()
+                    if not rejected:
+                        had_prior_rejection = False
+                    elif not had_prior_rejection or asyncio.get_running_loop().time() - started >= stale_rejection_grace:
+                        raise BrowserActionError("pin_rejected")
+                else:
+                    prompt = await self._visible(self.page.get_by_text(_PASSCODE_PROMPT, exact=True)) if segmented else []
+                    if not await self._visible(self.page.locator(f"{_PIN_INPUT}, {_PIN_SEGMENT}")) and not prompt:
+                        await self._wait_messaging_view()
+                        return {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
+                    if await self._visible(self.page.get_by_text(_PASSCODE_ERROR, exact=True)):
+                        raise BrowserActionError("unlock_failed")
                 if asyncio.get_running_loop().time() >= deadline:
                     raise BrowserActionError("unlock_failed")
                 await asyncio.sleep(0.1)
         except BrowserBlocked:
             raise
+        except BrowserActionError as exc:
+            if exc.reason == "pin_rejected":
+                raise BrowserActionError("pin_rejected") from None
+            raise BrowserActionError("unlock_failed") from None
         except Exception:
             # Playwright fill failures may include the supplied value in their
             # call log. Suppress that exception chain at this secret boundary.

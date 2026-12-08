@@ -652,6 +652,69 @@ def _fmt_popup_id(value: Any) -> str | None:
     return value if isinstance(value, str) and _SAFE_POPUP_ID.fullmatch(value) else None
 
 
+_SAFE_DOM_TAG = re.compile(r"^[a-z][a-z0-9-]{0,20}$")
+_SAFE_DOM_ATTR_TOKEN = re.compile(r"^[a-z0-9_-]{1,32}$")
+_SAFE_DOM_MAXLENGTH = re.compile(r"^-?[0-9]{1,6}$")
+_SAFE_DOM_OPACITY = re.compile(r"^[0-9]+(?:\.[0-9]{1,3})?$")
+_SAFE_CONTENTEDITABLE = frozenset({"true", "false", "plaintext-only", "inherit"})
+_SAFE_BOOL_STR = frozenset({"true", "false"})
+
+
+def _fmt_container_dom(value: Any) -> str | None:
+    """Format strictly allowlisted non-text DOM structure descriptors (no text or values)."""
+    if value == "empty":
+        return "empty"
+    if not isinstance(value, (list, tuple)):
+        return None
+    if not value:
+        return "empty"
+    parts: list[str] = []
+    for item in value[:24]:
+        if not isinstance(item, dict):
+            continue
+        raw_tag = str(item.get("tag", "")).strip().lower()
+        if not _SAFE_DOM_TAG.fullmatch(raw_tag):
+            continue
+        attrs: list[str] = []
+        for key in ("type", "inputmode", "autocomplete", "role"):
+            raw = item.get(key)
+            if isinstance(raw, str):
+                tok = raw.strip().lower()
+                if _SAFE_DOM_ATTR_TOKEN.fullmatch(tok):
+                    attrs.append(f"{key}={tok}")
+        raw_max = item.get("maxlength")
+        if isinstance(raw_max, str):
+            tok = raw_max.strip()
+            if _SAFE_DOM_MAXLENGTH.fullmatch(tok):
+                attrs.append(f"maxlength={tok}")
+        raw_ce = item.get("contenteditable")
+        if isinstance(raw_ce, str):
+            tok = raw_ce.strip().lower() or "true"
+            if tok in _SAFE_CONTENTEDITABLE:
+                attrs.append(f"contenteditable={tok}")
+        raw_ah = item.get("aria-hidden")
+        if isinstance(raw_ah, str):
+            tok = raw_ah.strip().lower()
+            if tok in _SAFE_BOOL_STR:
+                attrs.append(f"aria-hidden={tok}")
+        raw_tid = item.get("data-testid")
+        if isinstance(raw_tid, str):
+            norm_tid = _normalize_testid(raw_tid)
+            if norm_tid:
+                attrs.append(f"data-testid={norm_tid}")
+        raw_op = item.get("opacity")
+        if isinstance(raw_op, str):
+            tok = raw_op.strip()
+            if _SAFE_DOM_OPACITY.fullmatch(tok):
+                attrs.append(f"opacity={tok}")
+        for dim in ("width", "height"):
+            raw_dim = item.get(dim)
+            if type(raw_dim) is int and 0 <= raw_dim <= 100_000:
+                attrs.append(f"{dim}={raw_dim}")
+        parts.append(f"{raw_tag}({','.join(attrs)})" if attrs else raw_tag)
+    return ",".join(parts)[:900] if parts else "empty"
+
+
 def _fmt_embed_error(value: Any) -> str | None:
     """Sanitize visible text extracted strictly from xchatEmbedLoadError."""
     if not isinstance(value, str):
@@ -743,6 +806,7 @@ _DETAIL_ALLOWLIST: dict[str, Any] = {
     "recoveries": _fmt_int,
     "recovery": _fmt_enum(_DETAIL_RECOVERY),
     "embed_error": _fmt_embed_error,
+    "container_dom": _fmt_container_dom,
     "testids": _fmt_testids,
 }
 
@@ -1076,11 +1140,14 @@ class MessagingMixin:
         *,
         root: Any = None,
         include_folder: bool = True,
+        max_len: int = 600,
         **fields: Any,
     ) -> BrowserActionError:
         return BrowserActionError(
             reason,
-            detail=await self._dom_detail(check, root=root, include_folder=include_folder, **fields),
+            detail=await self._dom_detail(
+                check, root=root, include_folder=include_folder, max_len=max_len, **fields,
+            ),
         )
 
     async def _one(
@@ -2786,41 +2853,163 @@ class MessagingMixin:
         path = current.path.rstrip("/")
         return current.scheme == "https" and current.netloc == "x.com" and (path == "/i/chat/pin" or path.startswith("/i/chat/pin/"))
 
-    async def _pin_container_fields(self, pin_length: int) -> tuple[bool, list[Any], bool]:
-        """Recognize input(s) inside [data-testid="pin-code-input-container"] on /i/chat/pin/recovery.
+    async def _pin_container_dom_snapshot(self, container: Any) -> list[dict[str, Any]]:
+        """Collect bounded non-text structural metadata for pin-code-input-container descendants."""
+        try:
+            if hasattr(container, "evaluate"):
+                result = await container.evaluate(
+                    """root => {
+                      const out = [];
+                      const attrs = ['type', 'inputmode', 'autocomplete', 'maxlength', 'role', 'contenteditable', 'aria-hidden', 'data-testid'];
+                      const walk = node => {
+                        for (const el of node.children) {
+                          if (out.length >= 24) return;
+                          const style = getComputedStyle(el);
+                          const rect = el.getBoundingClientRect();
+                          const item = { tag: el.tagName.toLowerCase() };
+                          for (const attr of attrs) {
+                            const val = el.getAttribute(attr);
+                            if (val !== null) item[attr] = val;
+                          }
+                          item.opacity = style.opacity;
+                          item.width = Math.round(rect.width);
+                          item.height = Math.round(rect.height);
+                          out.push(item);
+                          if (el.shadowRoot) walk(el.shadowRoot);
+                          walk(el);
+                        }
+                      };
+                      if (root.shadowRoot) walk(root.shadowRoot);
+                      walk(root);
+                      return out;
+                    }"""
+                )
+                return result if isinstance(result, list) else []
+            if hasattr(container, "descendants"):
+                out: list[dict[str, Any]] = []
+                for node in container.descendants()[1:25]:
+                    attrs = getattr(node, "attrs", {}) or {}
+                    item: dict[str, Any] = {"tag": str(attrs.get("_tag", "div"))}
+                    for key in ("type", "inputmode", "autocomplete", "maxlength", "role", "contenteditable", "aria-hidden", "data-testid"):
+                        if key in attrs and isinstance(attrs[key], str):
+                            item[key] = attrs[key]
+                    out.append(item)
+                return out
+        except Exception:
+            pass
+        return []
 
-        Returns (container_present, fields, segmented). Empty fields with
-        container_present=True means the container is still hydrating.
+    async def _pin_container_fields(self, pin_length: int) -> tuple[Any, bool, list[Any], bool, bool]:
+        """Recognize editable field(s) inside [data-testid="pin-code-input-container"] on /i/chat/pin/recovery.
+
+        Accepts hidden or zero-size inputs as well as textarea, [contenteditable],
+        and [role="textbox"] descendants.
+
+        Returns (container, container_present, fields, segmented, no_fields).
         """
         if not self._on_passcode_recovery():
-            return False, [], False
+            return None, False, [], False, False
         containers = await self._visible(self.page.locator(_PIN_CONTAINER))
         if not containers:
-            return False, [], False
+            return None, False, [], False, False
         if len(containers) > 1:
             raise await self._dom_error("unsupported_dom", "unlock_multiple_pin_containers", scope_count=len(containers))
-        raw_inputs = await self._visible(containers[0].locator("input"))
+        container = containers[0]
+        raw_inputs = container.locator("input, textarea")
         inputs = []
-        for node in raw_inputs:
+        for idx in range(await raw_inputs.count()):
+            node = raw_inputs.nth(idx)
             input_type = (await node.get_attribute("type") or "text").lower()
             if input_type not in _PIN_CONTAINER_NON_TEXT_TYPES:
                 inputs.append(node)
         if not inputs:
-            return True, [], False
+            raw_editable = container.locator('[contenteditable], [role="textbox"]')
+            for idx in range(await raw_editable.count()):
+                node = raw_editable.nth(idx)
+                ce = await node.get_attribute("contenteditable")
+                role = (await node.get_attribute("role") or "").strip().lower()
+                if ce is not None and ce.strip().lower() == "false" and role != "textbox":
+                    continue
+                inputs.append(node)
+        if not inputs:
+            return container, True, [], False, True
         if len(inputs) == 1:
             maxlength = await inputs[0].get_attribute("maxlength")
             maxlength_stripped = maxlength.strip() if maxlength is not None else None
             aria_label = (await inputs[0].get_attribute("aria-label") or "").strip()
             if maxlength_stripped == "1" or _DIGIT_ARIA_PREFIX.match(aria_label):
-                return True, [], False
+                return container, True, [], False, False
             if maxlength_stripped is not None and maxlength_stripped.isdigit() and 1 < int(maxlength_stripped) < pin_length:
                 raise await self._dom_error("unsupported_dom", "unlock_pin_container_length_mismatch", pin_len_ok=False)
-            return True, inputs, False
+            return container, True, inputs, False, False
         if len(inputs) > pin_length:
             raise await self._dom_error("unsupported_dom", "unlock_pin_container_input_mismatch", input_count=len(inputs))
         if len(inputs) < pin_length or not self._on_passcode_recovery():
-            return True, [], False
-        return True, inputs, True
+            return container, True, [], False, False
+        return container, True, inputs, True, False
+
+    async def _focus_pin_target(self, container: Any, target: Any, *, require_target: bool = False) -> bool:
+        """Focus target inside container, clicking container as fallback; never allow focus outside container."""
+        if not hasattr(container, "evaluate"):
+            return True
+        focus_timeout = max(200, min(int(self.messaging_timeout_ms), 2000))
+        check_js = """root => {
+          let active = root.getRootNode().activeElement;
+          while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+            active = active.shadowRoot.activeElement;
+          }
+          return !!active && (active === root || root.contains(active));
+        }"""
+
+        async def _is_focused() -> bool:
+            try:
+                if not bool(await container.evaluate(check_js)):
+                    return False
+                if require_target:
+                    return bool(await target.evaluate(check_js))
+                return True
+            except Exception:
+                return False
+
+        for attempt in (
+            lambda: target.focus(timeout=focus_timeout),
+            lambda: target.evaluate("el => el.focus()"),
+        ):
+            try:
+                await attempt()
+            except Exception:
+                pass
+            if await _is_focused():
+                return True
+        try:
+            if await target.is_visible():
+                await target.click(timeout=focus_timeout)
+        except Exception:
+            pass
+        if await _is_focused():
+            return True
+        try:
+            await container.click(timeout=focus_timeout)
+        except Exception:
+            pass
+        if await _is_focused():
+            return True
+        try:
+            await target.evaluate("el => el.focus()")
+        except Exception:
+            pass
+        return await _is_focused()
+
+    async def _type_pin_into_target(
+        self, container: Any, target: Any, text: str, *, require_target: bool = False
+    ) -> None:
+        """Focus target inside pin-code-input-container and enter text via keyboard (never outside container)."""
+        if hasattr(self.page, "keyboard"):
+            if not await self._focus_pin_target(container, target, require_target=require_target):
+                raise BrowserActionError("unlock_failed")
+            await self.page.keyboard.type(text)
+            return
+        await target.fill(text)
 
     async def _pin_submit_buttons(self) -> list[Any]:
         """Return visible submit controls for the PIN recovery form, never Forgot PIN."""
@@ -2885,6 +3074,9 @@ class MessagingMixin:
         fields = []
         segmented = False
         in_container = False
+        pin_container = None
+        container_seen_at = None
+        container_no_fields_grace = min(0.5, (self.messaging_timeout_ms / 1000) / 4)
         deadline = asyncio.get_running_loop().time() + self.messaging_timeout_ms / 1000
         while not fields:
             try:
@@ -2892,12 +3084,28 @@ class MessagingMixin:
             except BrowserBlocked as exc:
                 if exc.reason != "pin_required":
                     raise
-            container_present, container_fields, container_segmented = await self._pin_container_fields(len(pin))
+            container, container_present, container_fields, container_segmented, no_fields = await self._pin_container_fields(len(pin))
             if container_fields:
+                pin_container = container
                 fields = container_fields
                 segmented = container_segmented
                 in_container = True
                 break
+            if container_present and no_fields:
+                now = asyncio.get_running_loop().time()
+                if container_seen_at is None:
+                    container_seen_at = now
+                if now - container_seen_at >= container_no_fields_grace:
+                    snapshot = await self._pin_container_dom_snapshot(container)
+                    raise await self._dom_error(
+                        "unsupported_dom",
+                        "unlock_pin_container_no_fields",
+                        on_recovery=self._on_passcode_recovery(),
+                        container_dom=snapshot,
+                        max_len=1500,
+                    )
+            else:
+                container_seen_at = None
             if not container_present:
                 segments = await self._segmented_passcode_fields()
                 if segments:
@@ -2947,12 +3155,14 @@ class MessagingMixin:
                         except BrowserBlocked as exc:
                             if exc.reason != "pin_required":
                                 raise
-                        _, current_fields, is_seg = await self._pin_container_fields(len(pin))
+                        current_container, _, current_fields, is_seg, _ = await self._pin_container_fields(len(pin))
                         if not is_seg or len(current_fields) != len(pin):
                             raise BrowserActionError("unlock_failed")
-                        await current_fields[index].fill(digit)
+                        await self._type_pin_into_target(
+                            current_container, current_fields[index], digit, require_target=True
+                        )
                 else:
-                    await fields[0].fill(pin)
+                    await self._type_pin_into_target(pin_container, fields[0], pin, require_target=False)
                 if self._on_pin_route() and await self._visible(self.page.locator(_PIN_CONTAINER)):
                     submit_buttons = await self._pin_submit_buttons()
                     if len(submit_buttons) > 1:
@@ -3030,5 +3240,9 @@ class MessagingMixin:
                 try:
                     if await field.is_visible():
                         await field.fill("")
+                    elif hasattr(field, "evaluate"):
+                        await field.evaluate(
+                            "el => { if ('value' in el) el.value = ''; else if (el.isContentEditable) el.textContent = ''; }"
+                        )
                 except Exception:
                     pass

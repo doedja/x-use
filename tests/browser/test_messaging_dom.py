@@ -665,12 +665,38 @@ def pin_container_recovery_screen(
         inputs_html = '<input type="tel" inputmode="numeric" maxlength="4" data-testid="pin-code-input">'
     elif variant == "single_input_password":
         inputs_html = '<input type="password" inputmode="numeric" maxlength="4" autocomplete="one-time-code">'
+    elif variant == "hidden_single_input":
+        boxes = "".join(
+            f'<div data-testid="pin-box-{index}" aria-hidden="true" style="display:inline-block;width:40px;height:48px;border:1px solid #999"></div>'
+            for index in range(4)
+        )
+        inputs_html = (
+            '<input type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="4" '
+            'style="position:absolute;opacity:0;width:0;height:0;border:0;padding:0;pointer-events:none">'
+            f'<div style="display:flex;gap:8px">{boxes}</div>'
+        )
+    elif variant == "display_none_until_click":
+        boxes = "".join(
+            f'<div data-testid="pin-box-{index}" aria-hidden="true" style="display:inline-block;width:40px;height:48px;border:1px solid #999"></div>'
+            for index in range(4)
+        )
+        inputs_html = (
+            '<input id="deferred-pin" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="4" '
+            'style="display:none">'
+            f'<div style="display:flex;gap:8px">{boxes}</div>'
+        )
+    elif variant == "contenteditable_cells":
+        inputs_html = "".join(
+            f'<div contenteditable="true" role="textbox" data-testid="pin-cell-{index}" '
+            f'style="display:inline-block;width:40px;height:48px;border:1px solid #999"></div>'
+            for index in range(4)
+        )
     else:
         raise ValueError(f"Unknown variant: {variant}")
     submit_html = '<button type="button" id="submit-pin">Continue</button>' if submit_button else ""
     content = (
         '<main><h1 data-testid="pin-title">Enter your PIN</h1>'
-        f'<div data-testid="pin-code-input-container">{inputs_html}</div>'
+        f'<div data-testid="pin-code-input-container" style="position:relative">{inputs_html}</div>'
         f'{submit_html}'
         '<button type="button" data-testid="pin-forgot-pin" id="forgot">Forgot PIN?</button>'
         '<p role="alert" data-testid="pin-error" id="error"></p></main>'
@@ -687,12 +713,24 @@ def pin_container_recovery_screen(
         + f'''<script>
       const shadow=document.querySelector('#embed').attachShadow({{mode:'open'}});
       shadow.innerHTML={json.dumps(content)};
-      const inputs=[...shadow.querySelectorAll('[data-testid="pin-code-input-container"] input')];
+      const container=shadow.querySelector('[data-testid="pin-code-input-container"]');
+      const fields=[...container.querySelectorAll('input, [contenteditable="true"]')];
       document.documentElement.dataset.unlockClicks='0';
       document.documentElement.dataset.forgotClicks='0';
       shadow.querySelector('#forgot').onclick=()=>document.documentElement.dataset.forgotClicks='1';
+      if ({json.dumps(variant)}==='display_none_until_click') {{
+        container.addEventListener('click',()=>{{
+          const inp=shadow.querySelector('#deferred-pin');
+          inp.style.display='block';
+          inp.style.opacity='0';
+          inp.style.width='1px';
+          inp.style.height='1px';
+          inp.focus();
+        }});
+      }}
       let submitted=false;
-      function readPin(){{return inputs.map(node=>node.value).join('');}}
+      function fieldVal(node){{return 'value' in node ? node.value : (node.textContent || '').trim();}}
+      function readPin(){{return fields.map(fieldVal).join('');}}
       function handleSubmit(){{
         if (submitted) return;
         submitted=true;
@@ -711,9 +749,9 @@ def pin_container_recovery_screen(
       if ({str(submit_button).lower()}) {{
         shadow.querySelector('#submit-pin').onclick=handleSubmit;
       }} else {{
-        for (const input of inputs) input.addEventListener('input',()=>{{
+        for (const field of fields) field.addEventListener('input',()=>{{
           if ({str(wrong_focus).lower()}) document.querySelector('#unrelated').focus();
-          const complete=inputs.length===1 ? inputs[0].value.length===4 : inputs.every(node=>node.value.length===1);
+          const complete=fields.length===1 ? fieldVal(fields[0]).length===4 : fields.every(node=>fieldVal(node).length===1);
           if (complete) handleSubmit();
         }});
       }}
@@ -729,6 +767,12 @@ def pin_container_recovery_screen(
     ("single_input", False, False, False),
     ("single_input", True, False, False),
     ("single_input_password", True, False, False),
+    ("hidden_single_input", False, False, False),
+    ("hidden_single_input", True, False, False),
+    ("display_none_until_click", False, False, False),
+    ("contenteditable_cells", False, False, False),
+    ("contenteditable_cells", False, False, True),
+    ("contenteditable_cells", True, False, False),
 ])
 async def test_native_pin_container_recovery_route_unlocks_and_loads_inbox(
     app, variant, submit_button, spinner_before_leave, wrong_focus
@@ -770,6 +814,8 @@ async def test_native_pin_container_recovery_blocks_get_inbox_with_pin_required(
     ("four_boxes", True, "Wrong passcode"),
     ("single_input", False, "Invalid PIN"),
     ("single_input", True, "The PIN you entered is incorrect."),
+    ("hidden_single_input", False, "Incorrect PIN. Please try again."),
+    ("contenteditable_cells", False, "Wrong passcode"),
 ])
 async def test_native_pin_container_recovery_wrong_pin_returns_pin_rejected(
     app, variant, submit_button, error_text
@@ -792,7 +838,47 @@ async def test_native_pin_container_recovery_wrong_pin_returns_pin_rejected(
     assert await app.page.locator("html").get_attribute("data-unlock-clicks") == "1"
     assert await app.page.locator("html").get_attribute("data-forgot-clicks") == "0"
     assert await app.page.locator("#unrelated").input_value() == "Human search"
-    assert await app.page.locator('#embed input').evaluate_all("inputs=>inputs.every(input=>input.value==='')")
+    assert await app.page.locator('#embed input, #embed [contenteditable="true"]').evaluate_all(
+        "nodes=>nodes.every(node=>('value' in node ? node.value : node.textContent.trim())==='')"
+    )
+
+
+async def test_native_pin_container_no_fields_fails_fast_with_non_text_structure_dump(app):
+    import time
+
+    boxes = "".join(
+        f'<div data-testid="pin-box-{index}" role="presentation" aria-hidden="true" '
+        f'aria-label="PRIVATE_LABEL_{index}" style="display:inline-block;opacity:1;width:40px;height:48px">'
+        f'PRIVATE_CELL_TEXT_{index}</div>'
+        for index in range(4)
+    )
+    content = (
+        '<main><h1 data-testid="pin-title">Enter your PIN</h1>'
+        f'<div data-testid="pin-code-input-container">'
+        f'<input type="hidden" value="SECRET_HIDDEN_VAL">{boxes}</div>'
+        '<button type="button" data-testid="pin-forgot-pin">Forgot PIN?</button></main>'
+    )
+    body = (
+        '<input id="unrelated" aria-label="Search" value="Human search">'
+        '<div data-testid="xchatEmbedRoute" id="embed"></div>'
+        + f"<script>const s=document.querySelector('#embed').attachShadow({{mode:'open'}});s.innerHTML={json.dumps(content)};document.querySelector('#unrelated').focus();</script>"
+    )
+    app.adapter.messaging_timeout_ms = 10_000
+    app.document("/i/chat/pin/recovery", body)
+    await app.page.goto("https://x.com/i/chat/pin/recovery")
+    started = time.monotonic()
+    with pytest.raises(BrowserActionError) as exc:
+        await app.adapter.unlock_messages("1234")
+    elapsed = time.monotonic() - started
+    assert exc.value.reason == "unsupported_dom"
+    assert elapsed < 3.0
+    assert "check=unlock_pin_container_no_fields" in exc.value.detail
+    assert "container_dom=" in exc.value.detail
+    assert "input(type=hidden" in exc.value.detail
+    assert "div(role=presentation,aria-hidden=true,data-testid=pin-box-0,opacity=1,width=40,height=48)" in exc.value.detail
+    for forbidden in ("PRIVATE_CELL_TEXT", "PRIVATE_LABEL", "SECRET_HIDDEN_VAL", "1234"):
+        assert forbidden not in exc.value.detail
+    assert await app.page.locator("#unrelated").input_value() == "Human search"
 
 
 async def test_native_already_unlocked_inbox_is_idempotent_with_observed_ready_state(app):

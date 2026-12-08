@@ -981,3 +981,85 @@ async def test_pin_container_wrong_pin_returns_pin_rejected_and_clears(box_count
     assert "1234" not in str(exc.value)
     assert exc.value.__suppress_context__ is True
     assert all(item.value == "" for item in inputs)
+
+
+@pytest.mark.asyncio
+async def test_pin_container_accepts_hidden_input_and_contenteditable_cells_and_dumps_no_fields():
+    from xuse.browser.messaging import _fmt_container_dom
+
+    # Hidden single input inside visible container
+    page = Page()
+    page.url = "https://x.com/i/chat/pin/recovery"
+    inbox = Node("Your inbox is empty", visible=False)
+    hidden_input = Node(attrs={"type": "text", "inputmode": "numeric", "maxlength": "4"}, visible=False)
+    container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": [hidden_input]})
+    page.children = {
+        '[data-testid="pin-code-input-container"]': [container],
+        '[data-testid="DMInbox"]': [inbox],
+    }
+
+    async def fill_hidden(value):
+        hidden_input.value = value
+        if value == "1234":
+            container.visible = False
+            inbox.visible = True
+            page.url = "https://x.com/i/chat"
+
+    hidden_input.fill = fill_hidden
+    result = await Browser(page).unlock_messages("1234")
+    assert result["status"] == "confirmed"
+
+    # Four contenteditable cells inside visible container
+    page2 = Page()
+    page2.url = "https://x.com/i/chat/pin/recovery"
+    inbox2 = Node("Your inbox is empty", visible=False)
+    cells = [Node(attrs={"contenteditable": "true", "role": "textbox"}) for _ in range(4)]
+    container2 = Node(attrs={"data-testid": "pin-code-input-container"}, children={"[contenteditable]": cells})
+    page2.children = {
+        '[data-testid="pin-code-input-container"]': [container2],
+        '[data-testid="DMInbox"]': [inbox2],
+    }
+
+    async def fill_cell(node, value):
+        node.value = value
+        if all(len(c.value) == 1 for c in cells):
+            assert "".join(c.value for c in cells) == "1234"
+            container2.visible = False
+            inbox2.visible = True
+            page2.url = "https://x.com/i/chat"
+
+    for cell in cells:
+        cell.fill = lambda value, node=cell: fill_cell(node, value)
+    result2 = await Browser(page2).unlock_messages("1234")
+    assert result2["status"] == "confirmed"
+
+    # No-field container fails fast with non-text structure dump
+    page3 = Page()
+    page3.url = "https://x.com/i/chat/pin/recovery"
+    box = Node("SECRET_BOX_TEXT", attrs={"_tag": "div", "role": "presentation", "aria-hidden": "true", "data-testid": "pin-slot-0"})
+    container3 = Node(attrs={"data-testid": "pin-code-input-container"}, children={"div": [box]})
+    page3.children = {'[data-testid="pin-code-input-container"]': [container3]}
+    with pytest.raises(BrowserActionError) as exc3:
+        await Browser(page3).unlock_messages("1234")
+    assert exc3.value.reason == "unsupported_dom"
+    assert "check=unlock_pin_container_no_fields" in exc3.value.detail
+    assert "container_dom=div(role=presentation,aria-hidden=true,data-testid=pin-slot-0)" in exc3.value.detail
+    assert "SECRET_BOX_TEXT" not in exc3.value.detail
+    assert "1234" not in exc3.value.detail
+
+    # Sanitizer drops text/invalid values while keeping allowlisted attributes
+    rendered = _fmt_container_dom([
+        {
+            "tag": "input", "type": "tel", "inputmode": "numeric", "autocomplete": "one-time-code",
+            "maxlength": "4", "role": "textbox", "contenteditable": "", "aria-hidden": "false",
+            "data-testid": "pin-code-input", "opacity": "0", "width": 0, "height": 0,
+            "value": "SECRET_PIN", "text": "SECRET_TEXT",
+        },
+        {"tag": "BAD TAG!", "type": "script"},
+    ])
+    assert rendered == (
+        "input(type=tel,inputmode=numeric,autocomplete=one-time-code,role=textbox,"
+        "maxlength=4,contenteditable=true,aria-hidden=false,data-testid=pin-code-input,"
+        "opacity=0,width=0,height=0)"
+    )
+    assert "SECRET" not in rendered

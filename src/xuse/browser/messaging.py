@@ -149,10 +149,16 @@ _READ_MESSAGE_WINDOW = r"""(entries, args) => {
           attr('data-testid') !== 'message-' + id ||
           entry.parentElement?.closest('[data-dm-item-key]')?.getAttribute('data-dm-item-key') !== id) id = null;
       if (id) {
-        const body = [...entry.querySelectorAll('[data-dm-message-focus-target] [data-testid="message-text-'+id+'"]')].filter(visible);
-        if (body.length !== 1 || body[0].closest('[data-dm-message-row]') !== entry) return {error:'unsupported_dom'};
-        text = authoredText(body[0]);
-        if (text === null) return {error:'unsupported_dom'};
+        // A verified row with no text body at all is a photo, GIF, sticker, voice note or shared
+        // post: it keeps its id (the send anchor) and reads as null text. A body that exists but
+        // is duplicated, misplaced or carries another row's id is still refused.
+        if (entry.querySelectorAll('[data-testid^="message-text-"]').length === 0) {
+          text = null;
+        } else {
+          const body = [...entry.querySelectorAll('[data-dm-message-focus-target] [data-testid="message-text-'+id+'"]')].filter(visible);
+          if (body.length !== 1 || body[0].closest('[data-dm-message-row]') !== entry) return {error:'unsupported_dom', check:'body'};
+          text = authoredText(body[0]);
+        }
       }
     }
     const direction = attr('data-direction'), own = attr('data-is-outgoing');
@@ -1780,7 +1786,7 @@ class MessagingMixin:
                             [await link.get_attribute("href") for link in links]])
         messages = await self._message_snapshot(scope, maximum=200)
         return {"headers": headers, "rows": [
-            {"key": "id:" + row["message_id"] if row["message_id"] else "text:" + row["text"],
+            {"key": "id:" + row["message_id"] if row["message_id"] else "text:" + (row["text"] or ""),
              "text": row["text"]} for row in messages],
             "empty": bool(await self._visible(scope.get_by_text(_EMPTY_CONVERSATION, exact=True))),
             "request": len(await self._visible(scope.locator(_REQUEST_PROMPT))) == 1}
@@ -2123,7 +2129,11 @@ class MessagingMixin:
             modern_row = await entry.get_attribute("data-dm-message-row") is not None
             if modern_row:
                 message_id = await self._modern_row_id(entry)
-                if message_id:
+                if message_id and await entry.locator('[data-testid^="message-text-"]').count() == 0:
+                    # A verified row with no text body (photo, GIF, sticker, voice note, shared
+                    # post): its id still anchors the send, its text is unknown, never guessed.
+                    text = None
+                elif message_id:
                     # The focus wrapper also contains the timestamp. Read only
                     # the unique visible body tied to this verified row UUID.
                     # A message can have another focus target for a preview.
@@ -2134,9 +2144,9 @@ class MessagingMixin:
                     owner = body.locator('xpath=ancestor::*[@data-dm-message-row][1]')
                     if await owner.get_attribute("data-dm-message-row") != message_id:
                         raise await self._dom_error("unsupported_dom", "message_snapshot_modern_owner_mismatch", root=entry)
+                    # Ambiguous authored text (a quote or preview beside the body) reads as null:
+                    # earlier rows only anchor the send, and the new row is confirmed separately.
                     text = await body.evaluate(_MODERN_BODY_TEXT)
-                    if text is None:
-                        raise await self._dom_error("unsupported_dom", "message_snapshot_modern_text_ambiguous", root=entry)
             status = await entry.get_attribute("data-status") or await entry.get_attribute("data-send-status")
             pending = status in {"pending", "sending", "failed", "error"} or bool(await self._visible(entry.locator('[data-testid="messageSending"], [data-testid="messageError"]')))
             result.append({
@@ -2171,7 +2181,8 @@ class MessagingMixin:
                 "maximum": 200, "textSelector": _ENTRY_TEXT,
             })
             if snapshot.get("error"):
-                raise await self._dom_error("unsupported_dom", "read_message_window_modern_body_error", root=scope)
+                check = "read_message_window_modern_" + str(snapshot.get("check") or "body") + "_error"
+                raise await self._dom_error("unsupported_dom", check, root=scope)
             return snapshot["messages"], snapshot["dom_count"]
         # The small locator-only seam used by offline unit fixtures.
         return await self._message_snapshot(scope, maximum=200), await locator.count()

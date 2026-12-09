@@ -44,6 +44,7 @@ def modern_chat_script(behavior="complete", *, header="alice", existing_text="Ea
           return {wrapper,row,body};
         };
         const history=shadow.querySelector('#history');history.append(makeRow(settings.old,settings.oldText,'sent').wrapper);
+        if(settings.oldText===null)history.querySelector('.body').remove();
         const composer=shadow.querySelector('textarea');composer.value=settings.draft;
         const controls=shadow.querySelector('#controls');
         const send=()=>{
@@ -111,7 +112,7 @@ async def test_native_modern_send_requires_causal_transition_and_lazy_control(ap
     await assert_disposed(app)
 
 
-@pytest.mark.parametrize("mutation", ["missing", "duplicate", "outside_focus", "wrong_id", "duplicate_focus"])
+@pytest.mark.parametrize("mutation", ["duplicate", "outside_focus", "wrong_id", "duplicate_focus"])
 async def test_native_verified_modern_read_rejects_missing_or_ambiguous_body(app, mutation):
     await load_chat(app, existing_text=PAYLOAD)
     await app.page.locator('[data-dm-message-row]').evaluate("""(row,args)=>{
@@ -125,6 +126,19 @@ async def test_native_verified_modern_read_rejects_missing_or_ambiguous_body(app
     with pytest.raises(BrowserActionError) as failure:
         await app.adapter.get_conversation(CHAT_URL)
     assert failure.value.reason == "unsupported_dom" and await app.clicks() == 0
+
+
+async def test_native_modern_row_without_text_body_reads_as_null_and_still_anchors_send(app):
+    # A photo, GIF, sticker or shared post has no text body: it reads as null text under its
+    # verified id instead of failing the whole conversation, and the send still anchors on it.
+    await load_chat(app, existing_text=None)
+    messages = (await app.adapter.get_conversation(CHAT_URL))["messages"]
+    assert [(message["message_id"], message["text"]) for message in messages] == [(OLD_ID, None)]
+    snapshot = await app.adapter._message_snapshot(await app.adapter._conversation_scope())
+    assert snapshot[0]["message_id"] == OLD_ID and snapshot[0]["text"] is None
+    result = await app.adapter.send_message("https://x.com/alice", PAYLOAD)
+    assert result["success"] and result["message_id"] == NEW_ID and await app.clicks() == 1
+    await assert_disposed(app)
 
 
 async def test_native_verified_modern_read_ignores_hidden_duplicate_body(app):

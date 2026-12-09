@@ -973,6 +973,140 @@ async def test_native_pin_container_gate_stuck_under_overlay_reports_container_a
     assert await app.page.locator("#unrelated").input_value() == "Human search"
 
 
+@pytest.mark.parametrize("submit_on_enter", [False, True])
+async def test_native_pin_container_react_key_only_single_input_with_digit_aria_label_unlocks(
+    app, submit_on_enter
+):
+    boxes = "".join('<div style="width:56px;height:64px"></div>' for _ in range(4))
+    content = (
+        '<main><h1 data-testid="pin-title">Enter your PIN</h1>'
+        '<div role="group" data-testid="pin-code-input-container" style="position:relative;width:258px;height:64px">'
+        f'<div aria-hidden="true" style="display:flex;gap:8px;width:258px;height:64px">{boxes}'
+        '<span style="width:56px;height:64px"></span><span style="width:2px;height:24px"></span></div>'
+        '<input type="text" inputmode="numeric" autocomplete="off" aria-label="Digit 1 of 4" value="99" '
+        'style="position:absolute;inset:0;opacity:1;width:258px;height:64px">'
+        '<span style="width:1px;height:1px"></span>'
+        '</div>'
+        '<button type="button" data-testid="pin-forgot-pin" id="forgot">Forgot PIN?</button></main>'
+    )
+    unlocked = '<main><section data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
+    body = (
+        '<input id="unrelated" aria-label="Search" value="Human search">'
+        '<div data-testid="xchatEmbedRoute" id="embed"></div>'
+        + f'''<script>
+      const shadow=document.querySelector('#embed').attachShadow({{mode:'open'}});
+      shadow.innerHTML={json.dumps(content)};
+      const inp=shadow.querySelector('input');
+      document.documentElement.dataset.digitKeys='0';
+      document.documentElement.dataset.enterKeys='0';
+      document.documentElement.dataset.forgotClicks='0';
+      shadow.querySelector('#forgot').onclick=()=>document.documentElement.dataset.forgotClicks='1';
+      let digits=['9','9'];
+      let selectedAll=false;
+      let submitted=false;
+      function completeUnlock(){{
+        if (submitted || digits.join('')!=='1234') return;
+        submitted=true;
+        setTimeout(()=>{{shadow.innerHTML={json.dumps(unlocked)};history.replaceState(null,'','/i/chat');}},80);
+      }}
+      inp.addEventListener('keydown',event=>{{
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase()==='a') {{
+          selectedAll=true;
+          return;
+        }}
+        if (event.key==='Backspace') {{
+          event.preventDefault();
+          digits=selectedAll ? [] : digits.slice(0,-1);
+          selectedAll=false;
+          inp.value=digits.join('');
+          return;
+        }}
+        if (/^[0-9]$/.test(event.key) && !event.ctrlKey && !event.metaKey) {{
+          event.preventDefault();
+          if (selectedAll) {{ digits=[]; selectedAll=false; }}
+          if (digits.length < 4) digits.push(event.key);
+          inp.value=digits.join('');
+          inp.setAttribute('aria-label','Digit '+Math.min(digits.length+1,4)+' of 4');
+          document.documentElement.dataset.digitKeys=String(Number(document.documentElement.dataset.digitKeys)+1);
+          if (!{str(submit_on_enter).lower()} && digits.length===4) completeUnlock();
+          return;
+        }}
+        if (event.key==='Enter') {{
+          document.documentElement.dataset.enterKeys=String(Number(document.documentElement.dataset.enterKeys)+1);
+          if ({str(submit_on_enter).lower()} && digits.length===4) completeUnlock();
+        }}
+      }});
+      document.querySelector('#unrelated').focus();
+      </script>'''
+    )
+    app.adapter.messaging_timeout_ms = 5_000
+    app.document("/i/chat/pin/recovery", body)
+    await app.page.goto("https://x.com/i/chat/pin/recovery")
+    result = await app.adapter.unlock_messages("1234")
+    assert result["success"] and result["status"] == "confirmed"
+    assert "1234" not in repr(result)
+    assert app.page.url == "https://x.com/i/chat"
+    assert (await app.adapter.get_inbox())["count"] == 1
+    assert await app.page.locator("html").get_attribute("data-digit-keys") == "4"
+    assert await app.page.locator("html").get_attribute("data-enter-keys") == ("1" if submit_on_enter else "0")
+    assert await app.page.locator("html").get_attribute("data-forgot-clicks") == "0"
+    assert await app.page.locator("#unrelated").input_value() == "Human search"
+
+
+async def test_native_pin_container_error_shown_fails_fast_with_post_type_diagnostics(app):
+    import time
+
+    boxes = "".join('<div style="width:56px;height:64px"></div>' for _ in range(4))
+    content = (
+        '<main><h1 data-testid="pin-title">Enter your PIN</h1>'
+        '<span data-testid="pin-hint-before">Enter 4 digits</span>'
+        '<div role="group" data-testid="pin-code-input-container" style="position:relative;width:258px;height:64px">'
+        f'<div aria-hidden="true" style="display:flex;gap:8px;width:258px;height:64px">{boxes}</div>'
+        '<input type="text" inputmode="numeric" autocomplete="off" aria-label="Digit 1 of 4" '
+        'style="position:absolute;inset:0;opacity:1;width:258px;height:64px">'
+        '</div>'
+        '<div id="err-slot"></div></main>'
+    )
+    body = (
+        '<input id="unrelated" aria-label="Search" value="Human search">'
+        '<div data-testid="xchatEmbedRoute" id="embed"></div>'
+        + f'''<script>
+      const shadow=document.querySelector('#embed').attachShadow({{mode:'open'}});
+      shadow.innerHTML={json.dumps(content)};
+      const inp=shadow.querySelector('input');
+      inp.addEventListener('input',()=>{{
+        if (inp.value.length===4) {{
+          inp.setAttribute('aria-invalid','true');
+          const hint=shadow.querySelector('[data-testid="pin-hint-before"]');
+          if (hint) hint.remove();
+          shadow.querySelector('#err-slot').innerHTML='<div role="alert" data-testid="pin-server-error">PRIVATE_ERROR_DETAIL</div>';
+        }}
+      }});
+      document.querySelector('#unrelated').focus();
+      </script>'''
+    )
+    app.adapter.messaging_timeout_ms = 10_000
+    app.document("/i/chat/pin/recovery", body)
+    await app.page.goto("https://x.com/i/chat/pin/recovery")
+    started = time.monotonic()
+    with pytest.raises(BrowserActionError) as exc:
+        await app.adapter.unlock_messages("1234")
+    elapsed = time.monotonic() - started
+    assert exc.value.reason == "unlock_failed"
+    assert elapsed < 4.0
+    assert "check=unlock_pin_container_error_shown" in exc.value.detail
+    assert "value_len=4" in exc.value.detail
+    assert "aria_invalid=true" in exc.value.detail
+    assert "alert_visible=True" in exc.value.detail
+    assert "error_testid_visible=True" in exc.value.detail
+    assert "added_testids=pin-server-error" in exc.value.detail
+    assert "removed_testids=pin-hint-before" in exc.value.detail
+    for forbidden in ("PRIVATE_ERROR_DETAIL", "1234"):
+        assert forbidden not in exc.value.detail
+    assert await app.page.locator("#embed input").input_value() == ""
+    assert await app.page.locator("#unrelated").input_value() == "Human search"
+
+
 async def test_native_already_unlocked_inbox_is_idempotent_with_observed_ready_state(app):
     app.document("/messages", '<main><div data-testid="DMInbox">Your inbox is empty</div></main>')
     result = await app.adapter.unlock_messages("1234")

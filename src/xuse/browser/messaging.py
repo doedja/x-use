@@ -755,6 +755,15 @@ def _fmt_container_dom(value: Any) -> str | None:
     return ",".join(parts)[:1000] if parts else "empty"
 
 
+_DETAIL_ARIA_INVALID = frozenset({"true", "false", "grammar", "spelling", "none"})
+
+
+def _fmt_testids_diff(value: Any) -> str | None:
+    if value == "none":
+        return "none"
+    return _fmt_testids(value, max_items=12, max_chars=200) or "none"
+
+
 def _fmt_embed_error(value: Any) -> str | None:
     """Sanitize visible text extracted strictly from xchatEmbedLoadError."""
     if not isinstance(value, str):
@@ -846,6 +855,12 @@ _DETAIL_ALLOWLIST: dict[str, Any] = {
     "recoveries": _fmt_int,
     "recovery": _fmt_enum(_DETAIL_RECOVERY),
     "embed_error": _fmt_embed_error,
+    "value_len": _fmt_int,
+    "aria_invalid": _fmt_enum(_DETAIL_ARIA_INVALID),
+    "alert_visible": _fmt_bool,
+    "error_testid_visible": _fmt_bool,
+    "added_testids": _fmt_testids_diff,
+    "removed_testids": _fmt_testids_diff,
     "container_dom": _fmt_container_dom,
     "testids": _fmt_testids,
 }
@@ -2992,14 +3007,94 @@ class MessagingMixin:
             pass
         return []
 
-    async def _pin_container_failure_detail(self, check: str, container: Any) -> str:
+    async def _pin_fields_value_len(self, fields: list[Any]) -> int:
+        """Return total character count across PIN fields without ever reading or returning the text."""
+        total = 0
+        for field in fields:
+            try:
+                if hasattr(field, "descendants"):
+                    val = await field.input_value()
+                    total += len(val) if isinstance(val, str) else 0
+                elif hasattr(field, "evaluate"):
+                    length = await field.evaluate(
+                        "el => ('value' in el ? String(el.value || '') : String(el.textContent || '')).length"
+                    )
+                    if isinstance(length, int) and length > 0:
+                        total += length
+                elif hasattr(field, "input_value"):
+                    val = await field.input_value()
+                    total += len(val) if isinstance(val, str) else 0
+            except Exception:
+                pass
+        return total
+
+    async def _pin_error_indicators(self, fields: list[Any]) -> tuple[bool, bool, str]:
+        """Inspect non-text error state: (alert_visible, error_testid_visible, aria_invalid)."""
+        alert_visible = False
+        try:
+            for node in await self._visible(self.page.locator('[role="alert"]')):
+                if (await node.inner_text()).strip():
+                    alert_visible = True
+                    break
+        except Exception:
+            pass
+        error_testid_visible = False
+        try:
+            err_loc = self.page.locator('[data-testid*="error" i]')
+            if hasattr(err_loc, "evaluate_all"):
+                error_testid_visible = bool(await err_loc.evaluate_all(
+                    """nodes => nodes.some(n => {
+                      if (!n.getClientRects().length || ['hidden','collapse'].includes(getComputedStyle(n).visibility)) return false;
+                      return (n.innerText || '').trim().length > 0;
+                    })"""
+                ))
+            else:
+                for node in await self._visible(err_loc):
+                    if (await node.inner_text()).strip():
+                        error_testid_visible = True
+                        break
+        except Exception:
+            pass
+        aria_invalid = "none"
+        for field in fields:
+            try:
+                raw = await field.get_attribute("aria-invalid")
+                if isinstance(raw, str):
+                    tok = raw.strip().lower()
+                    if tok in _DETAIL_ARIA_INVALID and tok != "none":
+                        aria_invalid = tok
+                        if tok == "true":
+                            break
+            except Exception:
+                pass
+        return alert_visible, error_testid_visible, aria_invalid
+
+    async def _pin_container_failure_detail(
+        self,
+        check: str,
+        container: Any,
+        *,
+        fields: list[Any] | None = None,
+        before_testids: set[str] | None = None,
+    ) -> str:
         snapshot = await self._pin_container_dom_snapshot(container) if container is not None else []
-        return await self._dom_detail(
-            check,
-            on_recovery=self._on_passcode_recovery(),
-            container_dom=snapshot,
-            max_len=1500,
-        )
+        extra: dict[str, Any] = {
+            "on_recovery": self._on_passcode_recovery(),
+        }
+        if fields is not None:
+            extra["value_len"] = await self._pin_fields_value_len(fields)
+            alert_vis, err_tid_vis, aria_inv = await self._pin_error_indicators(fields)
+            extra["aria_invalid"] = aria_inv
+            extra["alert_visible"] = alert_vis
+            extra["error_testid_visible"] = err_tid_vis
+        if before_testids is not None:
+            after_testids = set(await self._root_testids(limit=40))
+            added = sorted(after_testids - before_testids)
+            removed = sorted(before_testids - after_testids)
+            extra["added_testids"] = added if added else "none"
+            extra["removed_testids"] = removed if removed else "none"
+        extra["container_dom"] = snapshot
+        return await self._dom_detail(check, max_len=1800, **extra)
 
     async def _pin_container_fields(self, pin_length: int) -> tuple[Any, bool, list[Any], bool, bool]:
         """Recognize editable field(s) inside [data-testid="pin-code-input-container"] on /i/chat/pin/recovery.
@@ -3047,8 +3142,7 @@ class MessagingMixin:
         if len(inputs) == 1:
             maxlength = await inputs[0].get_attribute("maxlength")
             maxlength_stripped = maxlength.strip() if maxlength is not None else None
-            aria_label = (await inputs[0].get_attribute("aria-label") or "").strip()
-            if maxlength_stripped == "1" or _DIGIT_ARIA_PREFIX.match(aria_label):
+            if maxlength_stripped == "1":
                 return container, True, [], False, False
             if maxlength_stripped is not None and maxlength_stripped.isdigit() and 1 < int(maxlength_stripped) < pin_length:
                 raise await self._dom_error("unsupported_dom", "unlock_pin_container_length_mismatch", pin_len_ok=False)
@@ -3059,11 +3153,10 @@ class MessagingMixin:
             return container, True, [], False, False
         return container, True, inputs, True, False
 
-    async def _focus_pin_target(self, container: Any, target: Any, *, require_target: bool = False) -> bool:
-        """Focus target inside container, clicking container as fallback; never allow focus outside container."""
-        if not hasattr(container, "evaluate"):
+    async def _is_pin_focused(self, container: Any, target: Any, *, require_target: bool = False) -> bool:
+        """Return True iff the active element (piercing open shadow roots) is inside container (and target if required)."""
+        if not hasattr(container, "evaluate") or hasattr(container, "descendants"):
             return True
-        focus_timeout = max(200, min(int(self.messaging_timeout_ms), 2000))
         check_js = """root => {
           let active = root.getRootNode().activeElement;
           while (active && active.shadowRoot && active.shadowRoot.activeElement) {
@@ -3071,17 +3164,20 @@ class MessagingMixin:
           }
           return !!active && (active === root || root.contains(active));
         }"""
-
-        async def _is_focused() -> bool:
-            try:
-                if not bool(await container.evaluate(check_js)):
-                    return False
-                if require_target:
-                    return bool(await target.evaluate(check_js))
-                return True
-            except Exception:
+        try:
+            if not bool(await container.evaluate(check_js)):
                 return False
+            if require_target:
+                return bool(await target.evaluate(check_js))
+            return True
+        except Exception:
+            return False
 
+    async def _focus_pin_target(self, container: Any, target: Any, *, require_target: bool = False) -> bool:
+        """Focus target inside container, clicking container as fallback; never allow focus outside container."""
+        if not hasattr(container, "evaluate") or hasattr(container, "descendants"):
+            return True
+        focus_timeout = max(200, min(int(self.messaging_timeout_ms), 2000))
         for attempt in (
             lambda: target.focus(timeout=focus_timeout),
             lambda: target.evaluate("el => el.focus()"),
@@ -3090,14 +3186,14 @@ class MessagingMixin:
                 await attempt()
             except Exception:
                 pass
-            if await _is_focused():
+            if await self._is_pin_focused(container, target, require_target=require_target):
                 return True
         try:
             if await target.is_visible():
                 await target.click(timeout=focus_timeout)
         except Exception:
             pass
-        if await _is_focused():
+        if await self._is_pin_focused(container, target, require_target=require_target):
             return True
         for click_attempt in (
             lambda: container.click(timeout=focus_timeout),
@@ -3107,27 +3203,79 @@ class MessagingMixin:
                 await click_attempt()
             except Exception:
                 pass
-            if await _is_focused():
+            if await self._is_pin_focused(container, target, require_target=require_target):
                 return True
             try:
                 await target.evaluate("el => el.focus()")
             except Exception:
                 pass
-            if await _is_focused():
+            if await self._is_pin_focused(container, target, require_target=require_target):
                 return True
-        return await _is_focused()
+        return await self._is_pin_focused(container, target, require_target=require_target)
+
+    async def _clear_pin_target(self, target: Any) -> None:
+        """Clear any existing text in a focused PIN target via keyboard without reading or logging its contents."""
+        if not hasattr(self.page, "keyboard") or not hasattr(target, "evaluate") or hasattr(target, "descendants"):
+            return
+        try:
+            length = await target.evaluate(
+                "el => ('value' in el ? String(el.value || '') : String(el.textContent || '')).length"
+            )
+        except Exception:
+            length = 0
+        if not isinstance(length, int) or length <= 0:
+            return
+        await self.page.keyboard.press("ControlOrMeta+a")
+        await self.page.keyboard.press("Backspace")
+        try:
+            remaining = await target.evaluate(
+                "el => ('value' in el ? String(el.value || '') : String(el.textContent || '')).length"
+            )
+        except Exception:
+            remaining = 0
+        if isinstance(remaining, int) and remaining > 0:
+            for _ in range(min(remaining, 16)):
+                await self.page.keyboard.press("Backspace")
 
     async def _type_pin_into_target(
-        self, container: Any, target: Any, text: str, *, require_target: bool = False
+        self,
+        container: Any,
+        target: Any,
+        text: str,
+        *,
+        require_target: bool = False,
+        fields: list[Any] | None = None,
+        before_testids: set[str] | None = None,
     ) -> None:
-        """Focus target inside pin-code-input-container and enter text via keyboard (never outside container)."""
-        if hasattr(self.page, "keyboard"):
-            if not await self._focus_pin_target(container, target, require_target=require_target):
-                detail = await self._pin_container_failure_detail("unlock_pin_container_focus_failed", container)
-                raise BrowserActionError("unlock_failed", detail=detail)
-            await self.page.keyboard.type(text)
+        """Click/focus target inside pin-code-input-container, clear it, and enter text via real key presses."""
+        if not hasattr(self.page, "keyboard"):
+            await target.fill(text)
             return
-        await target.fill(text)
+        focus_timeout = max(200, min(int(self.messaging_timeout_ms), 2000))
+        clicked_visible = False
+        try:
+            if await target.is_visible():
+                await target.click(timeout=focus_timeout)
+                clicked_visible = await self._is_pin_focused(container, target, require_target=require_target)
+        except Exception:
+            clicked_visible = False
+        if not clicked_visible:
+            if not await self._focus_pin_target(container, target, require_target=require_target):
+                detail = await self._pin_container_failure_detail(
+                    "unlock_pin_container_focus_failed", container, fields=fields, before_testids=before_testids
+                )
+                raise BrowserActionError("unlock_failed", detail=detail)
+        await self._clear_pin_target(target)
+        if not await self._is_pin_focused(container, target, require_target=require_target):
+            if not await self._focus_pin_target(container, target, require_target=require_target):
+                detail = await self._pin_container_failure_detail(
+                    "unlock_pin_container_focus_failed", container, fields=fields, before_testids=before_testids
+                )
+                raise BrowserActionError("unlock_failed", detail=detail)
+        if clicked_visible and hasattr(target, "press_sequentially"):
+            await target.press_sequentially(text, delay=100)
+        else:
+            await self.page.keyboard.type(text, delay=100)
 
     async def _pin_submit_buttons(self) -> list[Any]:
         """Return visible submit controls for the PIN recovery form, never Forgot PIN."""
@@ -3270,11 +3418,18 @@ class MessagingMixin:
                     )
                 raise await self._dom_error("unsupported_dom", "unlock_wait_gate_timeout", on_recovery=self._on_passcode_recovery())
             await asyncio.sleep(0.1)
+        before_testids: set[str] | None = None
         try:
             if any([not await field.is_enabled() for field in fields]):
                 raise BrowserActionError("unlock_failed")
             had_prior_rejection = await self._pin_rejected_visible() if in_container else False
+            before_alert = False
+            before_err_tid = False
+            before_invalid = "none"
+            submitted_explicitly = False
             if in_container:
+                before_testids = set(await self._root_testids(limit=40))
+                before_alert, before_err_tid, before_invalid = await self._pin_error_indicators(fields)
                 if segmented:
                     for index, digit in enumerate(pin):
                         try:
@@ -3286,10 +3441,22 @@ class MessagingMixin:
                         if not is_seg or len(current_fields) != len(pin):
                             raise BrowserActionError("unlock_failed")
                         await self._type_pin_into_target(
-                            current_container, current_fields[index], digit, require_target=True
+                            current_container,
+                            current_fields[index],
+                            digit,
+                            require_target=True,
+                            fields=current_fields,
+                            before_testids=before_testids,
                         )
                 else:
-                    await self._type_pin_into_target(pin_container, fields[0], pin, require_target=False)
+                    await self._type_pin_into_target(
+                        pin_container,
+                        fields[0],
+                        pin,
+                        require_target=False,
+                        fields=fields,
+                        before_testids=before_testids,
+                    )
                 if self._on_pin_route() and await self.page.locator(_PIN_CONTAINER).count() > 0:
                     submit_buttons = await self._pin_submit_buttons()
                     if len(submit_buttons) > 1:
@@ -3298,6 +3465,7 @@ class MessagingMixin:
                         if not await submit_buttons[0].is_enabled():
                             raise BrowserActionError("unlock_failed")
                         await submit_buttons[0].click()
+                        submitted_explicitly = True
             elif segmented:
                 # The observed gate submits automatically after the fourth
                 # input. Address each numbered field directly despite focus
@@ -3323,6 +3491,8 @@ class MessagingMixin:
             wait_seconds = min(self.messaging_timeout_ms / 1000, 10.0) if in_container else self.messaging_timeout_ms / 1000
             deadline = started + wait_seconds
             stale_rejection_grace = min(1.0, (self.messaging_timeout_ms / 1000) / 2)
+            enter_sent = False
+            error_seen_at = None
             while True:
                 # Keep rate limits/login/challenges authoritative, allowing only
                 # the already known PIN gate while waiting for its dismissal.
@@ -3331,6 +3501,7 @@ class MessagingMixin:
                 except BrowserBlocked as exc:
                     if exc.reason != "pin_required":
                         raise
+                now = asyncio.get_running_loop().time()
                 if in_container:
                     on_gate = self._on_pin_route() or bool(
                         await self._visible(self.page.locator(f"{_PIN_CONTAINER}, {_PIN_INPUT}, {_PIN_SEGMENT}"))
@@ -3341,8 +3512,35 @@ class MessagingMixin:
                     rejected = await self._pin_rejected_visible()
                     if not rejected:
                         had_prior_rejection = False
-                    elif not had_prior_rejection or asyncio.get_running_loop().time() - started >= stale_rejection_grace:
+                    elif not had_prior_rejection or now - started >= stale_rejection_grace:
                         raise BrowserActionError("pin_rejected")
+                    cur_alert, cur_err_tid, cur_invalid = await self._pin_error_indicators(fields)
+                    new_error = (
+                        (cur_alert and not before_alert)
+                        or (cur_err_tid and not before_err_tid)
+                        or (cur_invalid == "true" and before_invalid != "true")
+                    )
+                    if new_error:
+                        if error_seen_at is None:
+                            error_seen_at = now
+                        if now - error_seen_at >= min(0.4, wait_seconds / 2):
+                            detail = await self._pin_container_failure_detail(
+                                "unlock_pin_container_error_shown",
+                                pin_container,
+                                fields=fields,
+                                before_testids=before_testids,
+                            )
+                            raise BrowserActionError("unlock_failed", detail=detail)
+                    else:
+                        error_seen_at = None
+                    if not new_error and not submitted_explicitly and not enter_sent and now - started >= 2.0:
+                        enter_sent = True
+                        target_for_enter = fields[-1]
+                        if hasattr(self.page, "keyboard"):
+                            if await self._focus_pin_target(pin_container, target_for_enter, require_target=False):
+                                await self.page.keyboard.press("Enter")
+                        elif hasattr(target_for_enter, "press"):
+                            await target_for_enter.press("Enter")
                 else:
                     prompt = await self._visible(self.page.get_by_text(_PASSCODE_PROMPT, exact=True)) if segmented else []
                     if not await self._visible(self.page.locator(f"{_PIN_INPUT}, {_PIN_SEGMENT}")) and not prompt:
@@ -3350,9 +3548,14 @@ class MessagingMixin:
                         return {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
                     if await self._visible(self.page.get_by_text(_PASSCODE_ERROR, exact=True)):
                         raise BrowserActionError("unlock_failed")
-                if asyncio.get_running_loop().time() >= deadline:
+                if now >= deadline:
                     if in_container and pin_container is not None:
-                        detail = await self._pin_container_failure_detail("unlock_pin_container_gate_stuck", pin_container)
+                        detail = await self._pin_container_failure_detail(
+                            "unlock_pin_container_gate_stuck",
+                            pin_container,
+                            fields=fields,
+                            before_testids=before_testids,
+                        )
                         raise BrowserActionError("unlock_failed", detail=detail)
                     raise BrowserActionError("unlock_failed")
                 await asyncio.sleep(0.1)
@@ -3364,14 +3567,18 @@ class MessagingMixin:
             if in_container and exc.reason == "unlock_failed" and exc.detail:
                 raise BrowserActionError("unlock_failed", detail=exc.detail) from None
             if in_container and pin_container is not None:
-                detail = await self._pin_container_failure_detail("unlock_pin_container_failed", pin_container)
+                detail = await self._pin_container_failure_detail(
+                    "unlock_pin_container_failed", pin_container, fields=fields, before_testids=before_testids
+                )
                 raise BrowserActionError("unlock_failed", detail=detail) from None
             raise BrowserActionError("unlock_failed") from None
         except Exception:
             # Playwright fill/type failures may include the supplied value in
             # their call log. Suppress that exception chain at this secret boundary.
             if in_container and pin_container is not None:
-                detail = await self._pin_container_failure_detail("unlock_pin_container_type_failed", pin_container)
+                detail = await self._pin_container_failure_detail(
+                    "unlock_pin_container_type_failed", pin_container, fields=fields, before_testids=before_testids
+                )
                 raise BrowserActionError("unlock_failed", detail=detail) from None
             raise BrowserActionError("unlock_failed") from None
         finally:

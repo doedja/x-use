@@ -1043,12 +1043,42 @@ async def test_pin_container_accepts_hidden_input_and_contenteditable_cells_and_
         await Browser(page3).unlock_messages("1234")
     assert exc3.value.reason == "unsupported_dom"
     assert "check=unlock_pin_container_no_fields" in exc3.value.detail
-    assert "container_dom=div(role=presentation,aria-hidden=true,data-testid=pin-slot-0)" in exc3.value.detail
+    assert "container_dom=self:div(data-testid=pin-code-input-container),div(role=presentation,aria-hidden=true,data-testid=pin-slot-0)" in exc3.value.detail
     assert "SECRET_BOX_TEXT" not in exc3.value.detail
     assert "1234" not in exc3.value.detail
 
-    # Sanitizer drops text/invalid values while keeping allowlisted attributes
+    # Attached-but-not-visible container with pin-title present still unlocks
+    page4 = Page()
+    page4.url = "https://x.com/i/chat/pin/recovery"
+    inbox4 = Node("Your inbox is empty", visible=False)
+    hidden_input4 = Node(attrs={"type": "text", "inputmode": "numeric", "maxlength": "4"}, visible=False)
+    container4 = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": [hidden_input4]}, visible=False)
+    title4 = Node("Enter your PIN", attrs={"data-testid": "pin-title"}, visible=False)
+    page4.children = {
+        '[data-testid="pin-code-input-container"]': [container4],
+        '[data-testid="pin-title"]': [title4],
+        '[data-testid="DMInbox"]': [inbox4],
+    }
+
+    async def fill_hidden4(value):
+        hidden_input4.value = value
+        if value == "1234":
+            inbox4.visible = True
+            page4.url = "https://x.com/i/chat"
+
+    hidden_input4.fill = fill_hidden4
+    result4 = await Browser(page4).unlock_messages("1234")
+    assert result4["status"] == "confirmed"
+
+    # Sanitizer drops text/invalid values while keeping allowlisted attributes and overlay metadata
     rendered = _fmt_container_dom([
+        {
+            "tag": "div", "self": True, "data-testid": "pin-code-input-container",
+            "visibility": "visible", "display": "contents", "opacity": "1", "width": 0, "height": 0,
+            "overlay": "true", "hit_tag": "div", "hit_testid": "xchatEmbedOverlays",
+            "hit_attrs": ["data-testid", "role", "BAD ATTR!"],
+            "text": "SECRET_OVERLAY",
+        },
         {
             "tag": "input", "type": "tel", "inputmode": "numeric", "autocomplete": "one-time-code",
             "maxlength": "4", "role": "textbox", "contenteditable": "", "aria-hidden": "false",
@@ -1058,6 +1088,9 @@ async def test_pin_container_accepts_hidden_input_and_contenteditable_cells_and_
         {"tag": "BAD TAG!", "type": "script"},
     ])
     assert rendered == (
+        "self:div(data-testid=pin-code-input-container,visibility=visible,display=contents,"
+        "opacity=1,width=0,height=0,overlay=true,hit_tag=div,hit_testid=xchatEmbedOverlays,"
+        "hit_attrs=data-testid+role),"
         "input(type=tel,inputmode=numeric,autocomplete=one-time-code,role=textbox,"
         "maxlength=4,contenteditable=true,aria-hidden=false,data-testid=pin-code-input,"
         "opacity=0,width=0,height=0)"

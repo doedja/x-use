@@ -97,6 +97,7 @@ _PIN_SEGMENT = (
     '[pattern="[0-9]*"][aria-label^="Digit "]'
 )
 _PIN_CONTAINER = '[data-testid="pin-code-input-container"]'
+_PIN_TITLE = '[data-testid="pin-title"]'
 _PIN_SUBMIT_NAME = re.compile(r"^(?:Unlock|Continue|Confirm|Next|Submit|Verify)$", re.I)
 _PASSCODE_PROMPT = re.compile(r"^Enter Passcode$", re.I)
 _PASSCODE_ERROR = re.compile(r"^(?:Incorrect|Invalid|Wrong) passcode(?:\.?|\. Try again\.?|, try again\.?)$", re.I)
@@ -654,10 +655,14 @@ def _fmt_popup_id(value: Any) -> str | None:
 
 _SAFE_DOM_TAG = re.compile(r"^[a-z][a-z0-9-]{0,20}$")
 _SAFE_DOM_ATTR_TOKEN = re.compile(r"^[a-z0-9_-]{1,32}$")
+_SAFE_DOM_ATTR_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,24}$")
 _SAFE_DOM_MAXLENGTH = re.compile(r"^-?[0-9]{1,6}$")
 _SAFE_DOM_OPACITY = re.compile(r"^[0-9]+(?:\.[0-9]{1,3})?$")
 _SAFE_CONTENTEDITABLE = frozenset({"true", "false", "plaintext-only", "inherit"})
 _SAFE_BOOL_STR = frozenset({"true", "false"})
+_SAFE_VISIBILITY = frozenset({"visible", "hidden", "collapse"})
+_SAFE_DISPLAY = re.compile(r"^[a-z-]{1,24}$")
+_SAFE_OVERLAY = frozenset({"true", "false", "zero_rect", "offscreen"})
 
 
 def _fmt_container_dom(value: Any) -> str | None:
@@ -669,7 +674,7 @@ def _fmt_container_dom(value: Any) -> str | None:
     if not value:
         return "empty"
     parts: list[str] = []
-    for item in value[:24]:
+    for item in value[:25]:
         if not isinstance(item, dict):
             continue
         raw_tag = str(item.get("tag", "")).strip().lower()
@@ -702,6 +707,16 @@ def _fmt_container_dom(value: Any) -> str | None:
             norm_tid = _normalize_testid(raw_tid)
             if norm_tid:
                 attrs.append(f"data-testid={norm_tid}")
+        raw_vis = item.get("visibility")
+        if isinstance(raw_vis, str):
+            tok = raw_vis.strip().lower()
+            if tok in _SAFE_VISIBILITY:
+                attrs.append(f"visibility={tok}")
+        raw_disp = item.get("display")
+        if isinstance(raw_disp, str):
+            tok = raw_disp.strip().lower()
+            if _SAFE_DISPLAY.fullmatch(tok):
+                attrs.append(f"display={tok}")
         raw_op = item.get("opacity")
         if isinstance(raw_op, str):
             tok = raw_op.strip()
@@ -711,8 +726,33 @@ def _fmt_container_dom(value: Any) -> str | None:
             raw_dim = item.get(dim)
             if type(raw_dim) is int and 0 <= raw_dim <= 100_000:
                 attrs.append(f"{dim}={raw_dim}")
-        parts.append(f"{raw_tag}({','.join(attrs)})" if attrs else raw_tag)
-    return ",".join(parts)[:900] if parts else "empty"
+        raw_ov = item.get("overlay")
+        if isinstance(raw_ov, str):
+            tok = raw_ov.strip().lower()
+            if tok in _SAFE_OVERLAY:
+                attrs.append(f"overlay={tok}")
+        raw_htag = item.get("hit_tag")
+        if isinstance(raw_htag, str):
+            tok = raw_htag.strip().lower()
+            if _SAFE_DOM_TAG.fullmatch(tok):
+                attrs.append(f"hit_tag={tok}")
+        raw_htid = item.get("hit_testid")
+        if isinstance(raw_htid, str):
+            norm_htid = _normalize_testid(raw_htid)
+            if norm_htid:
+                attrs.append(f"hit_testid={norm_htid}")
+        raw_hattrs = item.get("hit_attrs")
+        if isinstance(raw_hattrs, (list, tuple)):
+            safe_names = [
+                name.strip().lower()
+                for name in raw_hattrs[:8]
+                if isinstance(name, str) and _SAFE_DOM_ATTR_NAME.fullmatch(name.strip().lower())
+            ]
+            if safe_names:
+                attrs.append(f"hit_attrs={'+'.join(safe_names)}")
+        prefix = "self:" if item.get("self") is True else ""
+        parts.append(f"{prefix}{raw_tag}({','.join(attrs)})" if attrs else f"{prefix}{raw_tag}")
+    return ",".join(parts)[:1000] if parts else "empty"
 
 
 def _fmt_embed_error(value: Any) -> str | None:
@@ -1307,7 +1347,13 @@ class MessagingMixin:
             or await self._visible(self.page.locator(_PIN_CONTAINER))
             or (
                 self._on_passcode_recovery()
-                and await self._visible(self.page.get_by_text(_PASSCODE_PROMPT, exact=True))
+                and (
+                    await self._visible(self.page.get_by_text(_PASSCODE_PROMPT, exact=True))
+                    or (
+                        await self.page.locator(_PIN_CONTAINER).count() > 0
+                        and await self.page.locator(_PIN_TITLE).count() > 0
+                    )
+                )
             )
         ):
             raise BrowserBlocked("pin_required")
@@ -2854,12 +2900,14 @@ class MessagingMixin:
         return current.scheme == "https" and current.netloc == "x.com" and (path == "/i/chat/pin" or path.startswith("/i/chat/pin/"))
 
     async def _pin_container_dom_snapshot(self, container: Any) -> list[dict[str, Any]]:
-        """Collect bounded non-text structural metadata for pin-code-input-container descendants."""
+        """Collect bounded non-text structural metadata for pin-code-input-container and its descendants."""
         if hasattr(container, "descendants"):
             out: list[dict[str, Any]] = []
-            for node in container.descendants()[1:25]:
+            for idx, node in enumerate(container.descendants()[:25]):
                 attrs = getattr(node, "attrs", {}) or {}
                 item: dict[str, Any] = {"tag": str(attrs.get("_tag", "div"))}
+                if idx == 0:
+                    item["self"] = True
                 for key in ("type", "inputmode", "autocomplete", "maxlength", "role", "contenteditable", "aria-hidden", "data-testid"):
                     if key in attrs and isinstance(attrs[key], str):
                         item[key] = attrs[key]
@@ -2871,20 +2919,65 @@ class MessagingMixin:
                     """root => {
                       const out = [];
                       const attrs = ['type', 'inputmode', 'autocomplete', 'maxlength', 'role', 'contenteditable', 'aria-hidden', 'data-testid'];
+                      const describe = (el, isSelf) => {
+                        const style = getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        const item = { tag: el.tagName.toLowerCase() };
+                        if (isSelf) item.self = true;
+                        for (const attr of attrs) {
+                          const val = el.getAttribute(attr);
+                          if (val !== null) item[attr] = val;
+                        }
+                        if (isSelf) {
+                          item.visibility = style.visibility;
+                          item.display = style.display;
+                        }
+                        item.opacity = style.opacity;
+                        item.width = Math.round(rect.width);
+                        item.height = Math.round(rect.height);
+                        if (isSelf) {
+                          let targetRect = rect;
+                          if (targetRect.width <= 0 || targetRect.height <= 0) {
+                            for (const child of el.querySelectorAll('*')) {
+                              const cr = child.getBoundingClientRect();
+                              if (cr.width > 0 && cr.height > 0) { targetRect = cr; break; }
+                            }
+                          }
+                          if (targetRect.width <= 0 || targetRect.height <= 0) {
+                            item.overlay = 'zero_rect';
+                          } else {
+                            const cx = targetRect.left + targetRect.width / 2;
+                            const cy = targetRect.top + targetRect.height / 2;
+                            if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
+                              item.overlay = 'offscreen';
+                            } else {
+                              let hit = document.elementFromPoint(cx, cy);
+                              while (hit && hit.shadowRoot) {
+                                const inner = hit.shadowRoot.elementFromPoint(cx, cy);
+                                if (!inner || inner === hit) break;
+                                hit = inner;
+                              }
+                              if (!hit) {
+                                item.overlay = 'offscreen';
+                              } else if (hit === el || el.contains(hit)) {
+                                item.overlay = 'false';
+                              } else {
+                                item.overlay = 'true';
+                                item.hit_tag = hit.tagName.toLowerCase();
+                                const hitTid = hit.getAttribute('data-testid') || hit.closest?.('[data-testid]')?.getAttribute('data-testid');
+                                if (hitTid) item.hit_testid = hitTid;
+                                item.hit_attrs = [...hit.attributes].map(a => a.name).slice(0, 8);
+                              }
+                            }
+                          }
+                        }
+                        return item;
+                      };
+                      out.push(describe(root, true));
                       const walk = node => {
                         for (const el of node.children) {
-                          if (out.length >= 24) return;
-                          const style = getComputedStyle(el);
-                          const rect = el.getBoundingClientRect();
-                          const item = { tag: el.tagName.toLowerCase() };
-                          for (const attr of attrs) {
-                            const val = el.getAttribute(attr);
-                            if (val !== null) item[attr] = val;
-                          }
-                          item.opacity = style.opacity;
-                          item.width = Math.round(rect.width);
-                          item.height = Math.round(rect.height);
-                          out.push(item);
+                          if (out.length >= 25) return;
+                          out.push(describe(el, false));
                           if (el.shadowRoot) walk(el.shadowRoot);
                           walk(el);
                         }
@@ -2899,22 +2992,40 @@ class MessagingMixin:
             pass
         return []
 
+    async def _pin_container_failure_detail(self, check: str, container: Any) -> str:
+        snapshot = await self._pin_container_dom_snapshot(container) if container is not None else []
+        return await self._dom_detail(
+            check,
+            on_recovery=self._on_passcode_recovery(),
+            container_dom=snapshot,
+            max_len=1500,
+        )
+
     async def _pin_container_fields(self, pin_length: int) -> tuple[Any, bool, list[Any], bool, bool]:
         """Recognize editable field(s) inside [data-testid="pin-code-input-container"] on /i/chat/pin/recovery.
 
-        Accepts hidden or zero-size inputs as well as textarea, [contenteditable],
+        Accepts an attached container when [data-testid="pin-title"] is present in
+        the DOM even if the container is zero-size or reported not visible, and
+        accepts hidden/zero-size inputs as well as textarea, [contenteditable],
         and [role="textbox"] descendants.
 
         Returns (container, container_present, fields, segmented, no_fields).
         """
         if not self._on_passcode_recovery():
             return None, False, [], False, False
-        containers = await self._visible(self.page.locator(_PIN_CONTAINER))
-        if not containers:
-            return None, False, [], False, False
-        if len(containers) > 1:
-            raise await self._dom_error("unsupported_dom", "unlock_multiple_pin_containers", scope_count=len(containers))
-        container = containers[0]
+        container_loc = self.page.locator(_PIN_CONTAINER)
+        visible_containers = await self._visible(container_loc)
+        if visible_containers:
+            if len(visible_containers) > 1:
+                raise await self._dom_error("unsupported_dom", "unlock_multiple_pin_containers", scope_count=len(visible_containers))
+            container = visible_containers[0]
+        else:
+            attached_count = await container_loc.count()
+            if attached_count == 0 or await self.page.locator(_PIN_TITLE).count() == 0:
+                return None, False, [], False, False
+            if attached_count > 1:
+                raise await self._dom_error("unsupported_dom", "unlock_multiple_pin_containers", scope_count=attached_count)
+            container = container_loc.nth(0)
         raw_inputs = container.locator("input, textarea")
         inputs = []
         for idx in range(await raw_inputs.count()):
@@ -2988,16 +3099,22 @@ class MessagingMixin:
             pass
         if await _is_focused():
             return True
-        try:
-            await container.click(timeout=focus_timeout)
-        except Exception:
-            pass
-        if await _is_focused():
-            return True
-        try:
-            await target.evaluate("el => el.focus()")
-        except Exception:
-            pass
+        for click_attempt in (
+            lambda: container.click(timeout=focus_timeout),
+            lambda: container.evaluate("el => el.click()"),
+        ):
+            try:
+                await click_attempt()
+            except Exception:
+                pass
+            if await _is_focused():
+                return True
+            try:
+                await target.evaluate("el => el.focus()")
+            except Exception:
+                pass
+            if await _is_focused():
+                return True
         return await _is_focused()
 
     async def _type_pin_into_target(
@@ -3006,7 +3123,8 @@ class MessagingMixin:
         """Focus target inside pin-code-input-container and enter text via keyboard (never outside container)."""
         if hasattr(self.page, "keyboard"):
             if not await self._focus_pin_target(container, target, require_target=require_target):
-                raise BrowserActionError("unlock_failed")
+                detail = await self._pin_container_failure_detail("unlock_pin_container_focus_failed", container)
+                raise BrowserActionError("unlock_failed", detail=detail)
             await self.page.keyboard.type(text)
             return
         await target.fill(text)
@@ -3141,6 +3259,15 @@ class MessagingMixin:
                         else:
                             return {"success": True, "action": "unlock_messages", "status": "already_unlocked", "source": "browser_dom"}
             if asyncio.get_running_loop().time() >= deadline:
+                if container_present and container is not None:
+                    snapshot = await self._pin_container_dom_snapshot(container)
+                    raise await self._dom_error(
+                        "unsupported_dom",
+                        "unlock_wait_gate_timeout",
+                        on_recovery=self._on_passcode_recovery(),
+                        container_dom=snapshot,
+                        max_len=1500,
+                    )
                 raise await self._dom_error("unsupported_dom", "unlock_wait_gate_timeout", on_recovery=self._on_passcode_recovery())
             await asyncio.sleep(0.1)
         try:
@@ -3163,7 +3290,7 @@ class MessagingMixin:
                         )
                 else:
                     await self._type_pin_into_target(pin_container, fields[0], pin, require_target=False)
-                if self._on_pin_route() and await self._visible(self.page.locator(_PIN_CONTAINER)):
+                if self._on_pin_route() and await self.page.locator(_PIN_CONTAINER).count() > 0:
                     submit_buttons = await self._pin_submit_buttons()
                     if len(submit_buttons) > 1:
                         raise BrowserActionError("unlock_failed")
@@ -3193,7 +3320,8 @@ class MessagingMixin:
                     raise BrowserActionError("unlock_failed")
                 await submit.click()
             started = asyncio.get_running_loop().time()
-            deadline = started + self.messaging_timeout_ms / 1000
+            wait_seconds = min(self.messaging_timeout_ms / 1000, 10.0) if in_container else self.messaging_timeout_ms / 1000
+            deadline = started + wait_seconds
             stale_rejection_grace = min(1.0, (self.messaging_timeout_ms / 1000) / 2)
             while True:
                 # Keep rate limits/login/challenges authoritative, allowing only
@@ -3223,6 +3351,9 @@ class MessagingMixin:
                     if await self._visible(self.page.get_by_text(_PASSCODE_ERROR, exact=True)):
                         raise BrowserActionError("unlock_failed")
                 if asyncio.get_running_loop().time() >= deadline:
+                    if in_container and pin_container is not None:
+                        detail = await self._pin_container_failure_detail("unlock_pin_container_gate_stuck", pin_container)
+                        raise BrowserActionError("unlock_failed", detail=detail)
                     raise BrowserActionError("unlock_failed")
                 await asyncio.sleep(0.1)
         except BrowserBlocked:
@@ -3230,10 +3361,18 @@ class MessagingMixin:
         except BrowserActionError as exc:
             if exc.reason == "pin_rejected":
                 raise BrowserActionError("pin_rejected") from None
+            if in_container and exc.reason == "unlock_failed" and exc.detail:
+                raise BrowserActionError("unlock_failed", detail=exc.detail) from None
+            if in_container and pin_container is not None:
+                detail = await self._pin_container_failure_detail("unlock_pin_container_failed", pin_container)
+                raise BrowserActionError("unlock_failed", detail=detail) from None
             raise BrowserActionError("unlock_failed") from None
         except Exception:
-            # Playwright fill failures may include the supplied value in their
-            # call log. Suppress that exception chain at this secret boundary.
+            # Playwright fill/type failures may include the supplied value in
+            # their call log. Suppress that exception chain at this secret boundary.
+            if in_container and pin_container is not None:
+                detail = await self._pin_container_failure_detail("unlock_pin_container_type_failed", pin_container)
+                raise BrowserActionError("unlock_failed", detail=detail) from None
             raise BrowserActionError("unlock_failed") from None
         finally:
             for field in fields:

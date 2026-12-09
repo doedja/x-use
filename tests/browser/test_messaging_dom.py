@@ -874,9 +874,101 @@ async def test_native_pin_container_no_fields_fails_fast_with_non_text_structure
     assert elapsed < 3.0
     assert "check=unlock_pin_container_no_fields" in exc.value.detail
     assert "container_dom=" in exc.value.detail
+    assert "self:div(data-testid=pin-code-input-container,visibility=visible" in exc.value.detail
     assert "input(type=hidden" in exc.value.detail
     assert "div(role=presentation,aria-hidden=true,data-testid=pin-box-0,opacity=1,width=40,height=48)" in exc.value.detail
     for forbidden in ("PRIVATE_CELL_TEXT", "PRIVATE_LABEL", "SECRET_HIDDEN_VAL", "1234"):
+        assert forbidden not in exc.value.detail
+    assert await app.page.locator("#unrelated").input_value() == "Human search"
+
+
+async def test_native_pin_container_attached_not_visible_with_overlay_unlocks(app):
+    boxes = "".join(
+        f'<div data-testid="pin-box-{index}" aria-hidden="true" '
+        f'style="display:inline-block;width:40px;height:48px;border:1px solid #999"></div>'
+        for index in range(4)
+    )
+    content = (
+        '<main><h1 data-testid="pin-title">Enter your PIN</h1>'
+        '<div data-testid="pin-code-input-container" style="position:relative;width:0;height:0;overflow:visible">'
+        '<input type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="4" '
+        'style="position:absolute;opacity:0;width:0;height:0;border:0;padding:0;pointer-events:none">'
+        f'<div style="display:flex;gap:8px;width:200px;height:48px">{boxes}</div>'
+        '</div>'
+        '<button type="button" data-testid="pin-forgot-pin" id="forgot">Forgot PIN?</button></main>'
+    )
+    unlocked = '<main><section data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
+    body = (
+        '<input id="unrelated" aria-label="Search" value="Human search">'
+        '<div data-testid="xchatEmbedRoute" id="embed"></div>'
+        '<div data-testid="xchatEmbedOverlays" style="position:fixed;inset:0;z-index:9999;background:transparent"></div>'
+        + f'''<script>
+      const shadow=document.querySelector('#embed').attachShadow({{mode:'open'}});
+      shadow.innerHTML={json.dumps(content)};
+      const inp=shadow.querySelector('input');
+      document.documentElement.dataset.unlockClicks='0';
+      document.documentElement.dataset.forgotClicks='0';
+      shadow.querySelector('#forgot').onclick=()=>document.documentElement.dataset.forgotClicks='1';
+      inp.addEventListener('input',()=>{{
+        if (inp.value==='1234') {{
+          document.documentElement.dataset.unlockClicks='1';
+          setTimeout(()=>{{
+            shadow.innerHTML={json.dumps(unlocked)};
+            document.querySelector('[data-testid="xchatEmbedOverlays"]').remove();
+            history.replaceState(null,'','/i/chat');
+          }},80);
+        }}
+      }});
+      document.querySelector('#unrelated').focus();
+      </script>'''
+    )
+    app.document("/i/chat/pin/recovery", body)
+    await app.page.goto("https://x.com/i/chat/pin/recovery")
+    assert await app.page.locator('[data-testid="pin-code-input-container"]').count() == 1
+    assert not await app.page.locator('[data-testid="pin-code-input-container"]').is_visible()
+    result = await app.adapter.unlock_messages("1234")
+    assert result["success"] and result["status"] == "confirmed"
+    assert "1234" not in repr(result)
+    assert app.page.url == "https://x.com/i/chat"
+    assert (await app.adapter.get_inbox())["count"] == 1
+    assert await app.page.locator("html").get_attribute("data-unlock-clicks") == "1"
+    assert await app.page.locator("html").get_attribute("data-forgot-clicks") == "0"
+    assert await app.page.locator("#unrelated").input_value() == "Human search"
+
+
+async def test_native_pin_container_gate_stuck_under_overlay_reports_container_and_overlay_dump(app):
+    boxes = "".join(
+        f'<div data-testid="pin-box-{index}" aria-hidden="true" '
+        f'style="display:inline-block;width:40px;height:48px">PRIVATE_BOX_TEXT</div>'
+        for index in range(4)
+    )
+    content = (
+        '<main><h1 data-testid="pin-title">Enter your PIN</h1>'
+        '<div data-testid="pin-code-input-container" style="position:relative;width:0;height:0;overflow:visible">'
+        '<input type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="4" '
+        'style="position:absolute;opacity:0;width:0;height:0;border:0;padding:0;pointer-events:none">'
+        f'<div style="display:flex;gap:8px;width:200px;height:48px">{boxes}</div>'
+        '</div></main>'
+    )
+    body = (
+        '<input id="unrelated" aria-label="Search" value="Human search">'
+        '<div data-testid="xchatEmbedRoute" id="embed"></div>'
+        '<div data-testid="xchatEmbedOverlays" role="presentation" '
+        'style="position:fixed;inset:0;z-index:9999;background:transparent">PRIVATE_OVERLAY_TEXT</div>'
+        + f"<script>const s=document.querySelector('#embed').attachShadow({{mode:'open'}});s.innerHTML={json.dumps(content)};document.querySelector('#unrelated').focus();</script>"
+    )
+    app.adapter.messaging_timeout_ms = 600
+    app.document("/i/chat/pin/recovery", body)
+    await app.page.goto("https://x.com/i/chat/pin/recovery")
+    assert not await app.page.locator('[data-testid="pin-code-input-container"]').is_visible()
+    with pytest.raises(BrowserActionError) as exc:
+        await app.adapter.unlock_messages("1234")
+    assert exc.value.reason == "unlock_failed"
+    assert "check=unlock_pin_container_gate_stuck" in exc.value.detail
+    assert "self:div(data-testid=pin-code-input-container,visibility=visible" in exc.value.detail
+    assert "opacity=1,width=0,height=0,overlay=true,hit_tag=div,hit_testid=xchatEmbedOverlays,hit_attrs=" in exc.value.detail
+    assert "data-testid" in exc.value.detail
+    for forbidden in ("PRIVATE_BOX_TEXT", "PRIVATE_OVERLAY_TEXT", "1234"):
         assert forbidden not in exc.value.detail
     assert await app.page.locator("#unrelated").input_value() == "Human search"
 

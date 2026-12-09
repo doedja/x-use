@@ -2855,6 +2855,16 @@ class MessagingMixin:
 
     async def _pin_container_dom_snapshot(self, container: Any) -> list[dict[str, Any]]:
         """Collect bounded non-text structural metadata for pin-code-input-container descendants."""
+        if hasattr(container, "descendants"):
+            out: list[dict[str, Any]] = []
+            for node in container.descendants()[1:25]:
+                attrs = getattr(node, "attrs", {}) or {}
+                item: dict[str, Any] = {"tag": str(attrs.get("_tag", "div"))}
+                for key in ("type", "inputmode", "autocomplete", "maxlength", "role", "contenteditable", "aria-hidden", "data-testid"):
+                    if key in attrs and isinstance(attrs[key], str):
+                        item[key] = attrs[key]
+                out.append(item)
+            return out
         try:
             if hasattr(container, "evaluate"):
                 result = await container.evaluate(
@@ -2885,16 +2895,6 @@ class MessagingMixin:
                     }"""
                 )
                 return result if isinstance(result, list) else []
-            if hasattr(container, "descendants"):
-                out: list[dict[str, Any]] = []
-                for node in container.descendants()[1:25]:
-                    attrs = getattr(node, "attrs", {}) or {}
-                    item: dict[str, Any] = {"tag": str(attrs.get("_tag", "div"))}
-                    for key in ("type", "inputmode", "autocomplete", "maxlength", "role", "contenteditable", "aria-hidden", "data-testid"):
-                        if key in attrs and isinstance(attrs[key], str):
-                            item[key] = attrs[key]
-                    out.append(item)
-                return out
         except Exception:
             pass
         return []

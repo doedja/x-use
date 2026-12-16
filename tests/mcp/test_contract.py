@@ -68,6 +68,7 @@ EXPECTED_TOOLS: Dict[str, Dict[str, Any]] = {
     "update_account": {"params": {"account", "is_active", "proxy", "target_keywords",
                                   "competitor_profiles", "self_handles", "persona",
                                   "cookie_file", "action_config"}, "required": {"account"}},
+    "import_account_cookies": {"params": {"account", "cookies"}, "required": {"account", "cookies"}},
     "set_account_active": {"params": {"account", "active"}, "required": {"account", "active"}},
     "remove_account": {"params": {"account", "confirm"}, "required": {"account"}},
     "list_drafts": {"params": {"status", "account", "limit"}, "required": set()},

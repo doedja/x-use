@@ -1,10 +1,8 @@
-"""Account-management MCP tools: get_account, add_account, update_account,
-set_account_active, remove_account.
+"""Account-management MCP tools, including file and remote cookie imports.
 
 All mutations go through AccountsConfigWriter (validate -> backup -> atomic
-replace) and refresh the in-memory ConfigLoader afterwards. Secrets never
-cross the wire: cookie import is by server-side file path only, and every
-response passes through the mask_account filter.
+replace) and refresh the in-memory ConfigLoader afterwards. Responses never
+include cookie values.
 """
 import json
 import logging
@@ -93,6 +91,9 @@ class _CookieRollback(NamedTuple):
 
 
 _MAX_REPORTED_SKIPPED = 20
+_MAX_REMOTE_COOKIES = 200
+_MAX_REMOTE_COOKIE_BYTES = 64 * 1024
+_REMOTE_COOKIE_DOMAINS = ("x.com", ".x.com", "twitter.com", ".twitter.com")
 
 
 def _skipped_result(skipped: List[Dict[str, str]]) -> Dict[str, Any]:
@@ -125,8 +126,14 @@ def _import_cookies(account_id: str, cookie_file: str, *, config_dir: Optional[P
         if exc.detail:
             message += f" ({exc.detail})"
         raise ToolError(message) from None
-    data = report.cookies
     skipped = [{"name": name, "rule": rule} for name, rule in report.skipped]
+    # A single account must not import the browser's multi-account session.
+    data = []
+    for cookie in report.cookies:
+        if cookie["name"] == "auth_multi":
+            skipped.append({"name": "auth_multi", "rule": "multi_account"})
+        else:
+            data.append(cookie)
     try:
         normalized = (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     except UnicodeError:
@@ -211,8 +218,44 @@ def _commit_cookie_copy(rollback: Optional[_CookieRollback]) -> None:
         logger.warning("Could not remove the cookie backup %s.", rollback.backup)
 
 
+def _import_cookie_content(account: str, cookies: List[Dict[str, Any]],
+                           config_dir: Path) -> Tuple[str, Optional[_CookieRollback], List[Dict[str, str]]]:
+    """Bound the entire export, including optional cookies and exporter metadata."""
+    if len(cookies) > _MAX_REMOTE_COOKIES:
+        raise ToolError("Cookie import accepts at most 200 cookies.")
+    if any(cookie.get("domain") not in _REMOTE_COOKIE_DOMAINS for cookie in cookies):
+        raise ToolError("Cookie domains must be x.com or twitter.com.")
+    try:
+        content = json.dumps(cookies, ensure_ascii=False, allow_nan=False,
+                             separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        raise ToolError("Cookie export must be valid UTF-8 JSON.") from None
+    if len(content) > _MAX_REMOTE_COOKIE_BYTES:
+        raise ToolError("Cookie export exceeds the 64 KB limit.")
+
+    rollback = None
+    try:
+        # mkstemp creates the file with mode 0600. Remove the raw export
+        # before saving the account or waiting for a warm session to close.
+        fd, name = tempfile.mkstemp(prefix=".cookie-import-", suffix=".json")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+            path, rollback, skipped = _import_cookies(account, name, config_dir=config_dir)
+        finally:
+            os.unlink(name)
+    except OSError:
+        _discard_cookie_copy(rollback, account)
+        raise ToolError("Could not write or remove the private cookie export.") from None
+    except Exception:
+        # File validation details can name credentials. Only skipped names
+        # may be returned to a remote caller. Keep raw errors out of guard's logs.
+        raise ToolError("Cookie import failed. Check both required X session cookies and server storage.") from None
+    return path, rollback, skipped
+
+
 def register_account_tools(server, ctx: Ctx) -> None:
-    """Register the five account-management tools on the MCP server."""
+    """Register the account-management tools on the MCP server."""
 
     @server.tool(annotations=READ_ONLY_LOCAL)
     @guard
@@ -294,7 +337,31 @@ def register_account_tools(server, ctx: Ctx) -> None:
         if cookie_file:
             cookie_rel, cookie_copied, skipped_cookies = _import_cookies(account, cookie_file,
                 config_dir=Path(ctx.config_loader.accounts_file).parent)
+        return await _save_update(account, cookie_rel, cookie_copied, skipped_cookies,
+                                  is_active=is_active, proxy=proxy, target_keywords=target_keywords,
+                                  competitor_profiles=competitor_profiles, self_handles=self_handles,
+                                  persona=persona, action_config=action_config)
 
+    @server.tool(annotations=LOCAL_WRITE_IDEMPOTENT)
+    @guard
+    async def import_account_cookies(account: str, cookies: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Refresh an existing account from a trusted sign-in client's Cookie-Editor
+        array (up to 200 cookies, 64 KB, x.com or twitter.com domains). Requires
+        secure, unexpired x.com auth_token and ct0. Closes the warm session and
+        preserves pauses, budgets and drafts. Never paste cookies into chat."""
+        _known_account(ctx, account)
+        imported = _import_cookie_content(account, cookies, Path(ctx.config_loader.accounts_file).parent)
+        return await _save_update(account, *imported)
+
+    async def _save_update(account: str, cookie_rel: Optional[str],
+                           cookie_copied: Optional[_CookieRollback],
+                           skipped_cookies: List[Dict[str, str]], *,
+                           is_active: Optional[bool] = None, proxy: Optional[str] = None,
+                           target_keywords: Optional[List[str]] = None,
+                           competitor_profiles: Optional[List[str]] = None,
+                           self_handles: Optional[List[str]] = None,
+                           persona: Optional[str] = None,
+                           action_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         def _apply(accounts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             _require_current_account(accounts, account)
             for raw in accounts:

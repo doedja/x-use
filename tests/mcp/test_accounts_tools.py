@@ -1,8 +1,14 @@
 """Account-management tool tests: CRUD over tmp accounts.json with backups."""
 import json
+import logging
+import stat
 from pathlib import Path
 
 import pytest
+
+from xuse.browser.cookies import normalize_cookies
+from xuse.mcp import accounts_tools
+from xuse.mcp.safety import SafetyStore
 
 from helpers import (  # noqa: F401 — imported fixtures register for this module
     accounts,
@@ -137,6 +143,133 @@ async def test_update_account_clear_proxy_with_empty_string(mcp_server, config_l
     assert result["ok"] is True
     entry = [a for a in read_disk(config_loader) if a["account_id"] == "acc1"][0]
     assert "proxy" not in entry
+
+
+@pytest.fixture
+def remote_cookies():
+    return [
+        {"name": "auth_token", "value": "private-login", "domain": ".x.com", "path": "/",
+         "secure": True, "httpOnly": True, "sameSite": "no_restriction", "expirationDate": 4102444800},
+        {"name": "ct0", "value": "private-csrf", "domain": "x.com", "path": "/",
+         "secure": True, "httpOnly": False, "sameSite": "lax", "expires": -1},
+    ]
+
+
+@pytest.fixture
+def imported_files(monkeypatch):
+    """Observe the private source while the real file importer has access to it."""
+    files = []
+    original = accounts_tools._import_cookies
+
+    def observe(account, cookie_file, **kwargs):
+        source = Path(cookie_file)
+        files.append((source, stat.S_IMODE(source.stat().st_mode)))
+        return original(account, cookie_file, **kwargs)
+
+    monkeypatch.setattr(accounts_tools, "_import_cookies", observe)
+    yield files
+    for path, mode in files:
+        assert mode == 0o600
+        assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_import_account_cookies_refreshes_only_session(
+        mcp_server, config_loader, isolated_config_dir, remote_cookies, imported_files,
+        session_pool, draft_store, caplog):
+    await session_pool.acquire("acc1")
+    rows = read_disk(config_loader)
+    rows[0].update(is_active=False, cookies=[{"name": "auth_token", "value": "private-old"}])
+    config_loader.accounts_file.write_text(json.dumps(rows), encoding="utf-8")
+    config_loader.accounts = rows
+    safety = SafetyStore(isolated_config_dir / "safety.sqlite3", clock=lambda: 1700000000)
+    mcp_server.xuse_ctx.safety_store = safety
+    safety.reserve("acc1", "read")
+    safety.pause("acc1", "session_expired")
+    before = safety.status("acc1")
+    draft = draft_store.create("acc1", "post_tweet", {"text": "test"}, "test")
+    cookies = remote_cookies + [
+        {"name": "kept_optional", "value": "private-optional", "domain": ".x.com"},
+        {"name": "auth_multi", "value": "private-multi", "domain": ".x.com", "secure": True},
+        {"name": "legacy", "value": "private-legacy", "domain": ".twitter.com"},
+    ]
+    caplog.set_level(logging.DEBUG)
+    result = await call_tool(mcp_server, "import_account_cookies", {"account": "acc1", "cookies": cookies})
+
+    assert result["ok"] and len(imported_files) == 1
+    assert result["skipped_cookie_count"] == 2
+    assert {item["name"] for item in result["skipped_cookies"]} == {"legacy", "auth_multi"}
+    assert "private-" not in json.dumps(result) + caplog.text
+    remaining = json.dumps({k: v for k, v in result.items() if k != "skipped_cookies"})
+    for cookie in cookies:
+        assert cookie["name"] not in remaining
+    dest = isolated_config_dir / "acc1_cookies.json"
+    assert json.loads(dest.read_text(encoding="utf-8")) == normalize_cookies(cookies[:3])
+    rows[0].pop("cookies")
+    rows[0]["cookie_file_path"] = "config/acc1_cookies.json"
+    assert read_disk(config_loader) == config_loader.accounts == rows
+    assert session_pool.entry_for("acc1") is None
+    assert safety.status("acc1") == before
+    assert draft_store.list("pending") == [draft]
+
+
+@pytest.mark.asyncio
+async def test_import_account_cookies_accepts_exact_limits(mcp_server, isolated_config_dir, remote_cookies):
+    cookies = remote_cookies + [
+        {"name": f"extra{i}", "domain": ".x.com", "value": "optional"} for i in range(198)
+    ]
+    cookies[0]["metadata"] = ""
+    size = len(json.dumps(cookies, separators=(",", ":")).encode())
+    cookies[0]["metadata"] = "a" * (65536 - size)
+    result = await call_tool(mcp_server, "import_account_cookies", {"account": "acc1", "cookies": cookies})
+    assert result["ok"] and "skipped_cookies" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing_auth", "missing_csrf", "insecure", "foreign", "count", "bytes"])
+async def test_import_account_cookies_refuses_invalid_export_without_disclosure(
+        mcp_server, config_loader, isolated_config_dir, remote_cookies, imported_files, caplog, case):
+    cookies = remote_cookies
+    if case == "missing_auth":
+        cookies.pop(0)
+    elif case == "missing_csrf":
+        cookies.pop()
+    elif case == "insecure":
+        cookies[0]["secure"] = False
+    elif case == "foreign":
+        cookies.append({"name": "foreign", "domain": "x.com.evil.test", "value": "private-foreign"})
+    elif case == "count":
+        cookies.extend({"name": f"extra{i}", "domain": ".x.com", "value": "private-extra"} for i in range(199))
+    elif case == "bytes":
+        cookies[0]["metadata"] = "界" * 22000
+    dest = isolated_config_dir / "acc1_cookies.json"
+    dest.write_bytes(b"previous")
+    previous = read_disk(config_loader)
+    caplog.set_level(logging.DEBUG)
+    result = await call_tool(mcp_server, "import_account_cookies", {"account": "acc1", "cookies": cookies})
+    error = assert_error_envelope(result)
+    assert len(error["message"].splitlines()) == 1
+    assert "private-" not in json.dumps(result) + caplog.text
+    for name in ("auth_token", "ct0", "foreign"):
+        assert name not in json.dumps(result)
+    assert len(imported_files) == (0 if case in ("foreign", "count", "bytes") else 1)
+    assert dest.read_bytes() == b"previous"
+    assert read_disk(config_loader) == previous
+
+
+@pytest.mark.asyncio
+async def test_import_account_cookies_rolls_back_on_stale_config(
+        mcp_server, config_loader, isolated_config_dir, remote_cookies, imported_files, caplog):
+    dest = isolated_config_dir / "acc1_cookies.json"
+    dest.write_bytes(b"previous")
+    config_loader.accounts_file.write_text("[]", encoding="utf-8")
+    caplog.set_level(logging.DEBUG)
+    result = await call_tool(mcp_server, "import_account_cookies", {"account": "acc1", "cookies": remote_cookies})
+    assert_error_envelope(result, "no longer exists")
+    assert len(imported_files) == 1
+    assert dest.read_bytes() == b"previous"
+    assert not list(isolated_config_dir.glob(".acc1_cookies-*"))
+    assert "private-" not in json.dumps(result) + caplog.text
 
 
 @pytest.mark.asyncio

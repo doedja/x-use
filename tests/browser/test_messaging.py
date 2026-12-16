@@ -44,6 +44,7 @@ class Node:
         self.value = ""
         self.clicked = 0
         self.fill_error = False
+        self.fill_calls = []
 
     def locator(self, selector):
         found = []
@@ -99,6 +100,7 @@ class Node:
         return "textarea"
 
     async def fill(self, value):
+        self.fill_calls.append(value)
         if self.fill_error:
             raise RuntimeError(f"Call log: fill({value!r})")
         self.value = value
@@ -307,6 +309,17 @@ async def test_disabled_send_never_clicks():
 
 
 @pytest.mark.asyncio
+async def test_restored_identical_draft_is_reused_without_retyping():
+    browser = SendBrowser([], [message(message_id="new")])
+    browser.field.value = "hello"
+    result = await browser.send_message("10-20", "hello")
+    assert result["status"] == "confirmed"
+    assert result["reused_draft"] is True
+    assert browser.field.fill_calls == []
+    assert browser.send.clicked == 1
+
+
+@pytest.mark.asyncio
 async def test_existing_human_draft_is_preserved():
     browser = SendBrowser([], [])
     browser.field.value = "human draft"
@@ -314,7 +327,43 @@ async def test_existing_human_draft_is_preserved():
         await browser.send_message("10-20", "hello")
     assert exc.value.reason == "composer_not_empty"
     assert browser.field.value == "human draft"
+    assert browser.field.fill_calls == []
     assert browser.send.clicked == 0
+
+
+@pytest.mark.asyncio
+async def test_draft_restored_after_fill_is_never_sent():
+    browser = SendBrowser([], [message(message_id="new")])
+    original_fill = browser.field.fill
+    async def fill_then_restore(value):
+        await original_fill(value)
+        original_assert = browser._assert_send_route
+        async def restore_before_click(*args, **kwargs):
+            await original_assert(*args, **kwargs)
+            if kwargs.get("stage") == "before_click":
+                browser.field.value = value + " restored draft"
+        browser._assert_send_route = restore_before_click
+    browser.field.fill = fill_then_restore
+    with pytest.raises(BrowserActionError) as exc:
+        await browser.send_message("10-20", "hello")
+    assert exc.value.reason == "outcome_unknown"
+    assert "check=send_message_text_mismatch" in exc.value.detail
+    assert "stage=click" in exc.value.detail
+    assert browser.send.clicked == 0
+
+
+@pytest.mark.asyncio
+async def test_error_raised_by_the_send_click_is_unconfirmed_not_a_click_failure():
+    browser = SendBrowser([], [])
+    def fail_after_dispatch():
+        raise RuntimeError("Execution context was destroyed")
+    browser.send.on_click = fail_after_dispatch
+    with pytest.raises(BrowserActionError) as exc:
+        await browser.send_message("10-20", "hello")
+    assert exc.value.reason == "send_unconfirmed"
+    assert "check=send_message_click_dispatch_error" in exc.value.detail
+    assert exc.value.diagnostics["stage"] == "click_dispatch_error"
+    assert browser.send.clicked == 1
 
 
 @pytest.mark.asyncio
@@ -325,6 +374,10 @@ async def test_send_playwright_call_log_does_not_expose_private_message():
         await browser.send_message("10-20", "private message")
     assert exc.value.reason == "outcome_unknown"
     assert "private message" not in str(exc.value)
+    assert "private message" not in exc.value.detail
+    assert "check=send_message_type_error" in exc.value.detail
+    assert "stage=type" in exc.value.detail
+    assert "error_type=RuntimeError" in exc.value.detail
     assert exc.value.__suppress_context__ is True
     assert browser.send.clicked == 0
 
@@ -441,6 +494,9 @@ async def test_redirect_between_composer_fill_and_send_never_clicks():
     with pytest.raises(BrowserActionError) as exc:
         await browser.send_message("10-20", "hello")
     assert exc.value.reason == "conversation_mismatch"
+    assert "check=send_route_after_fill_mismatch" in exc.value.detail
+    assert "url=https://x.com/messages/10-30" in exc.value.detail
+    assert "expected=https://x.com/messages/10-20" in exc.value.detail
     assert browser.send.clicked == 0
 
 
@@ -454,6 +510,9 @@ async def test_redirect_during_policy_validation_never_clicks():
     with pytest.raises(BrowserActionError) as exc:
         await browser.send_message("10-20", "hello")
     assert exc.value.reason == "conversation_mismatch"
+    assert "check=send_route_before_click_mismatch" in exc.value.detail
+    assert "url=https://x.com/messages/10-30" in exc.value.detail
+    assert "expected=https://x.com/messages/10-20" in exc.value.detail
     assert browser.send.clicked == 0
 
 
@@ -617,3 +676,423 @@ def test_recipient_normalization(value, expected):
 def test_profile_recipient_rejects_untrusted_urls_routes_and_display_labels(value):
     with pytest.raises(ValueError):
         normalize_recipient(value)
+
+
+@pytest.mark.asyncio
+async def test_numeric_open_mismatch_reports_check_url_ids_and_testids():
+    page = Page(children={
+        'a[href^="/i/chat/"]': [Node("Private snippet", {"href": "/i/chat/10-20"})],
+        '[data-testid]': [
+            Node(attrs={"data-testid": "dm-inbox-panel"}),
+            Node(attrs={"data-testid": "dm-conversation-item-10:20"}),
+        ],
+    })
+    page.url = "https://x.com/i/chat"
+    browser = Browser(page)
+    with pytest.raises(BrowserActionError) as exc:
+        await browser.get_conversation("10-99")
+    assert exc.value.reason == "conversation_mismatch"
+    detail = exc.value.detail
+    assert "check=open_conversation_numeric_row_not_found" in detail
+    assert "url=https://x.com/i/chat" in detail
+    assert "expected_id=10-99" in detail
+    assert "observed_ids=inbox:10-20" in detail
+    assert "request_folder=none" in detail
+    assert "dm-inbox-panel" in detail
+    assert "Private snippet" not in detail
+
+
+@pytest.mark.asyncio
+async def test_controls_conversation_guard_and_reply_state_report_detail():
+    from xuse.browser.controls import ControlsMixin
+
+    class ControlsBrowser(ControlsMixin, Browser):
+        pass
+
+    page = Page(children={
+        '[data-testid="dm-message-request-prompt"]': [Node(attrs={"data-testid": "dm-message-request-prompt"})],
+        '[data-testid="dm-composer-textarea"]': [Node(attrs={"data-testid": "dm-composer-textarea"})],
+        '[data-testid]': [
+            Node(attrs={"data-testid": "dm-message-request-prompt"}),
+            Node(attrs={"data-testid": "dm-composer-textarea"}),
+        ],
+    })
+    page.url = "https://x.com/i/chat/requests/10-20"
+    browser = ControlsBrowser(page)
+    with pytest.raises(BrowserActionError) as conflict:
+        await browser._conversation_reply_state(page)
+    assert conflict.value.reason == "unsupported_dom"
+    assert "check=conversation_reply_state_conflict" in conflict.value.detail
+    assert "request_folder=requests" in conflict.value.detail
+    assert "prompts=1" in conflict.value.detail
+    assert "composers=1" in conflict.value.detail
+    assert "dm-message-request-prompt" in conflict.value.detail
+
+    page.url = "https://x.com/i/chat/10-30"
+    with pytest.raises(BrowserActionError) as guard_err:
+        await browser._conversation_guard(page, "https://x.com/i/chat/requests/10-20", {"alice"})
+    assert guard_err.value.reason == "conversation_mismatch"
+    assert "check=conversation_guard_mismatch" in guard_err.value.detail
+    assert "url=https://x.com/i/chat/10-30" in guard_err.value.detail
+    assert "expected=https://x.com/i/chat/requests/10-20" in guard_err.value.detail
+    assert "route_ok=False" in guard_err.value.detail
+    assert "participants=alice" in guard_err.value.detail
+
+
+@pytest.mark.asyncio
+async def test_send_message_to_unaccepted_request_raises_acceptance_required():
+    prompt = Node(children={
+        '[data-testid="dm-message-request-accept-button"]': [Node("Accept")],
+    })
+    scope = Node(children={
+        '[data-testid="dm-message-request-prompt"]': [prompt],
+        '[data-testid="DMConversationHeader"]': [Node("@reqsender")],
+    })
+    page = Page(children={'[data-testid="dm-conversation-panel"]': [scope]})
+    page.url = "https://x.com/i/chat/requests/10-50"
+    browser = Browser(page)
+    with pytest.raises(BrowserActionError) as exc:
+        await browser.send_message("10-50", "hello")
+    assert exc.value.reason == "acceptance_required"
+    assert "check=send_message_acceptance_required" in exc.value.detail
+    assert "url=https://x.com/i/chat/requests/10-50" in exc.value.detail
+
+
+def test_format_detail_enforces_allowlist_and_drops_text_and_display_names():
+    from xuse.browser.messaging import _format_detail
+
+    detail = _format_detail(
+        "open_conversation_numeric_row_not_found",
+        url="https://user:secret@x.com/i/chat/requests/10-50?token=private#frag",
+        expected_id="Member Name",
+        actual_id="10-50",
+        observed_ids=[("inbox", ["10-20", "Member Name"]), ("requests", ["10-50", "hello world"])],
+        participants=["alice", "Display Name"],
+        count=True,
+        rows=2,
+        prompt_controls=["button:Accept", "button:Netra Runtime", "button:Delete"],
+        dialog_controls=["button:Cancel", "button:Bro wanted collab"],
+        reply_state="prompt",
+        stage="observe",
+        error_type="TimeoutError",
+        testids=["dm-message-request-item-10:50", "invalid testid with spaces"],
+        text="Private DM body",
+        display_name="Netra Runtime",
+        cookie="auth_token=secret",
+    )
+    assert "check=open_conversation_numeric_row_not_found" in detail
+    assert "url=https://x.com/i/chat/requests/10-50" in detail
+    assert "actual_id=10-50" in detail
+    assert "observed_ids=inbox:10-20|requests:10-50" in detail
+    assert "participants=alice" in detail
+    assert "rows=2" in detail
+    assert "prompt_controls=button:Accept,button:Delete" in detail
+    assert "dialog_controls=button:Cancel" in detail
+    assert "reply_state=prompt" in detail
+    assert "stage=observe" in detail
+    assert "error_type=TimeoutError" in detail
+    assert "testids=dm-message-request-item-<id>" in detail
+    for forbidden in ("secret", "token", "private", "frag", "Member", "Netra", "Display", "Private DM", "Bro", "cookie", "count=", "expected_id=", "invalid"):
+        assert forbidden not in detail
+    assert "error_type=" not in _format_detail("x", error_type="Playwright call log: secret")
+
+    from xuse.browser.messaging import _classify_click_error
+
+    err = RuntimeError(
+        'Locator.click: Timeout 2500ms exceeded.\n'
+        '  - <div data-testid="dm-file-drop-overlay">Private text</div> intercepts pointer events'
+    )
+    assert _classify_click_error(err) == ("intercepted", "dm-file-drop-overlay")
+    assert _classify_click_error(RuntimeError("element is not stable")) == ("not_stable", None)
+    click_detail = _format_detail(
+        "send_message_click_error",
+        stage="click",
+        error_type="Error",
+        click_blocker="intercepted",
+        click_method="dom",
+        intercept_testid="BottomBar",
+        hit_tag="div",
+        in_viewport=True,
+    )
+    assert "stage=click" in click_detail
+    assert "error_type=Error" in click_detail
+    assert "click_blocker=intercepted" in click_detail
+    assert "click_method=dom" in click_detail
+    assert "intercept_testid=BottomBar" in click_detail
+    assert "hit_tag=div" in click_detail
+    assert "in_viewport=True" in click_detail
+    for send_stage in ("open", "composer", "type", "click", "observe"):
+        assert f"stage={send_stage}" in _format_detail("send_stage_check", stage=send_stage)
+
+
+@pytest.mark.asyncio
+async def test_failure_after_composer_fill_never_raises_acceptance_required():
+    browser = SendBrowser([], [message(message_id="new")], enabled=False)
+
+    async def fill_then_mount_prompt(value):
+        browser.field.value = value
+        prompt = Node(children={'[data-testid="dm-message-request-accept-button"]': [Node("Accept")]})
+        browser.page.children['[data-testid="dm-message-request-prompt"]'] = [prompt]
+
+    browser.field.fill = fill_then_mount_prompt
+    with pytest.raises(BrowserActionError) as exc:
+        await browser.send_message("10-20", "typed before failure")
+    assert exc.value.reason == "send_disabled"
+    assert exc.value.reason != "acceptance_required"
+    assert browser.field.value == "typed before failure"
+    assert browser.send.clicked == 0
+
+
+@pytest.mark.asyncio
+async def test_embed_error_sanitization_and_embed_testid_priority():
+    from xuse.browser.messaging import _fmt_embed_error, _format_detail
+
+    assert _fmt_embed_error("  Something\nwent\twrong.\r\n\x00\x07\x1b\x7f\x85  Try   again! ") == (
+        "Something went wrong. Try again!"
+    )
+    long_text = "Chat failed: " + ("x" * 200)
+    truncated = _fmt_embed_error(long_text)
+    assert len(truncated) == 120
+    assert truncated == long_text[:120]
+    assert _fmt_embed_error("\x00\x1b \n\t ") is None
+    assert _fmt_embed_error(123) is None
+
+    detail = _format_detail(
+        "chat_embed_load_error",
+        url="https://x.com/i/chat",
+        recoveries=2,
+        recovery="reload",
+        embed_error="Unable\tto\x00load\nchat\x1b " + ("z" * 150),
+    )
+    assert "check=chat_embed_load_error" in detail
+    assert "recoveries=2" in detail
+    assert "recovery=reload" in detail
+    assert "embed_error=Unable toload chat " in detail
+    embed_val = detail.split("embed_error=", 1)[1]
+    assert len(embed_val) == 120
+    assert all(ord(ch) >= 32 and ord(ch) != 127 for ch in embed_val)
+    assert "recovery=" not in _format_detail("chat_embed_load_error", recovery="invalid")
+
+    many = [Node(attrs={"data-testid": f"AppTabBar_Item_{i}"}) for i in range(20)]
+    many.extend([
+        Node(attrs={"data-testid": "xchatEmbedOverlays"}),
+        Node(attrs={"data-testid": "xchatEmbedRoute"}),
+        Node(attrs={"data-testid": "xchatEmbedLoadError"}),
+    ])
+    page = Page(children={"[data-testid]": many})
+    browser = Browser(page)
+    ordered = await browser._root_testids(limit=12)
+    assert ordered[:3] == ["xchatEmbedLoadError", "xchatEmbedRoute", "xchatEmbedOverlays"]
+
+
+@pytest.mark.asyncio
+async def test_pin_container_four_digit_boxes_auto_submit_and_leave_pin_route():
+    page = Page()
+    page.url = "https://x.com/i/chat/pin/recovery"
+    inbox = Node("Your inbox is empty", visible=False)
+    forgot = Node("Forgot PIN?", {"role": "button", "data-testid": "pin-forgot-pin"})
+    digits = [Node(attrs={"type": "tel", "maxlength": "1"}) for _ in range(4)]
+    container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": digits})
+    page.children = {
+        '[data-testid="pin-code-input-container"]': [container],
+        '[data-testid="pin-forgot-pin"]': [forgot],
+        '[data-testid="DMInbox"]': [inbox],
+    }
+
+    async def fill_digit(node, value):
+        node.fill_calls.append(value)
+        node.value = value
+        if all(len(d.value) == 1 for d in digits):
+            assert "".join(d.value for d in digits) == "1234"
+            container.visible = False
+            for d in digits:
+                d.visible = False
+            inbox.visible = True
+            page.url = "https://x.com/i/chat"
+
+    for digit in digits:
+        digit.fill = lambda value, node=digit: fill_digit(node, value)
+
+    browser = Browser(page)
+    result = await browser.unlock_messages("1234")
+    assert result == {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
+    assert "1234" not in repr(result)
+    assert forgot.clicked == 0
+
+
+@pytest.mark.asyncio
+async def test_pin_container_single_input_submits_and_leaves_pin_route():
+    page = Page()
+    page.url = "https://x.com/i/chat/pin/recovery"
+    inbox = Node("Your inbox is empty", visible=False)
+    pin_input = Node(attrs={"type": "tel", "maxlength": "4", "data-testid": "pin-code-input"})
+    container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": [pin_input]})
+    forgot = Node("Forgot PIN?", {"role": "button", "data-testid": "pin-forgot-pin"})
+
+    def on_submit():
+        assert pin_input.value == "1234"
+        container.visible = False
+        pin_input.visible = False
+        inbox.visible = True
+        page.url = "https://x.com/i/chat"
+
+    submit = Node("Continue", {"role": "button"}, on_click=on_submit)
+    page.children = {
+        '[data-testid="pin-code-input-container"]': [container],
+        "button": [forgot, submit],
+        '[data-testid="DMInbox"]': [inbox],
+    }
+
+    browser = Browser(page)
+    result = await browser.unlock_messages("1234")
+    assert result == {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
+    assert "1234" not in repr(result)
+    assert submit.clicked == 1
+    assert forgot.clicked == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("box_count", [4, 1])
+async def test_pin_container_wrong_pin_returns_pin_rejected_and_clears(box_count):
+    page = Page()
+    page.url = "https://x.com/i/chat/pin/recovery"
+    error_node = Node("", {"role": "alert", "data-testid": "pin-error"}, visible=False)
+    inputs = [Node(attrs={"type": "tel", "maxlength": "1" if box_count == 4 else "4"}) for _ in range(box_count)]
+    container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": inputs})
+    page.children = {
+        '[data-testid="pin-code-input-container"]': [container],
+        '[data-testid="pin-error"]': [error_node],
+    }
+
+    async def fill_and_reject(node, value):
+        node.fill_calls.append(value)
+        node.value = value
+        if value != "" and ((box_count == 1 and len(node.value) == 4) or (box_count == 4 and all(len(i.value) == 1 for i in inputs))):
+            error_node.text = "Incorrect PIN. Please try again."
+            error_node.visible = True
+
+    for item in inputs:
+        item.fill = lambda value, node=item: fill_and_reject(node, value)
+
+    browser = Browser(page)
+    with pytest.raises(BrowserActionError) as exc:
+        await browser.unlock_messages("1234")
+    assert exc.value.reason == "pin_rejected"
+    assert "1234" not in str(exc.value)
+    assert exc.value.__suppress_context__ is True
+    assert all(item.value == "" for item in inputs)
+
+
+@pytest.mark.asyncio
+async def test_pin_container_accepts_hidden_input_and_contenteditable_cells_and_dumps_no_fields():
+    from xuse.browser.messaging import _fmt_container_dom
+
+    # Hidden single input inside visible container
+    page = Page()
+    page.url = "https://x.com/i/chat/pin/recovery"
+    inbox = Node("Your inbox is empty", visible=False)
+    hidden_input = Node(attrs={"type": "text", "inputmode": "numeric", "maxlength": "4"}, visible=False)
+    container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": [hidden_input]})
+    page.children = {
+        '[data-testid="pin-code-input-container"]': [container],
+        '[data-testid="DMInbox"]': [inbox],
+    }
+
+    async def fill_hidden(value):
+        hidden_input.value = value
+        if value == "1234":
+            container.visible = False
+            inbox.visible = True
+            page.url = "https://x.com/i/chat"
+
+    hidden_input.fill = fill_hidden
+    result = await Browser(page).unlock_messages("1234")
+    assert result["status"] == "confirmed"
+
+    # Four contenteditable cells inside visible container
+    page2 = Page()
+    page2.url = "https://x.com/i/chat/pin/recovery"
+    inbox2 = Node("Your inbox is empty", visible=False)
+    cells = [Node(attrs={"contenteditable": "true", "role": "textbox"}) for _ in range(4)]
+    container2 = Node(attrs={"data-testid": "pin-code-input-container"}, children={"[contenteditable]": cells})
+    page2.children = {
+        '[data-testid="pin-code-input-container"]': [container2],
+        '[data-testid="DMInbox"]': [inbox2],
+    }
+
+    async def fill_cell(node, value):
+        node.value = value
+        if all(len(c.value) == 1 for c in cells):
+            assert "".join(c.value for c in cells) == "1234"
+            container2.visible = False
+            inbox2.visible = True
+            page2.url = "https://x.com/i/chat"
+
+    for cell in cells:
+        cell.fill = lambda value, node=cell: fill_cell(node, value)
+    result2 = await Browser(page2).unlock_messages("1234")
+    assert result2["status"] == "confirmed"
+
+    # No-field container fails fast with non-text structure dump
+    page3 = Page()
+    page3.url = "https://x.com/i/chat/pin/recovery"
+    box = Node("SECRET_BOX_TEXT", attrs={"_tag": "div", "role": "presentation", "aria-hidden": "true", "data-testid": "pin-slot-0"})
+    container3 = Node(attrs={"data-testid": "pin-code-input-container"}, children={"div": [box]})
+    page3.children = {'[data-testid="pin-code-input-container"]': [container3]}
+    with pytest.raises(BrowserActionError) as exc3:
+        await Browser(page3).unlock_messages("1234")
+    assert exc3.value.reason == "unsupported_dom"
+    assert "check=unlock_pin_container_no_fields" in exc3.value.detail
+    assert "container_dom=self:div(data-testid=pin-code-input-container),div(role=presentation,aria-hidden=true,data-testid=pin-slot-0)" in exc3.value.detail
+    assert "SECRET_BOX_TEXT" not in exc3.value.detail
+    assert "1234" not in exc3.value.detail
+
+    # Attached-but-not-visible container with pin-title present still unlocks
+    page4 = Page()
+    page4.url = "https://x.com/i/chat/pin/recovery"
+    inbox4 = Node("Your inbox is empty", visible=False)
+    hidden_input4 = Node(attrs={"type": "text", "inputmode": "numeric", "maxlength": "4"}, visible=False)
+    container4 = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": [hidden_input4]}, visible=False)
+    title4 = Node("Enter your PIN", attrs={"data-testid": "pin-title"}, visible=False)
+    page4.children = {
+        '[data-testid="pin-code-input-container"]': [container4],
+        '[data-testid="pin-title"]': [title4],
+        '[data-testid="DMInbox"]': [inbox4],
+    }
+
+    async def fill_hidden4(value):
+        hidden_input4.value = value
+        if value == "1234":
+            inbox4.visible = True
+            page4.url = "https://x.com/i/chat"
+
+    hidden_input4.fill = fill_hidden4
+    result4 = await Browser(page4).unlock_messages("1234")
+    assert result4["status"] == "confirmed"
+
+    # Sanitizer drops text/invalid values while keeping allowlisted attributes and overlay metadata
+    rendered = _fmt_container_dom([
+        {
+            "tag": "div", "self": True, "data-testid": "pin-code-input-container",
+            "visibility": "visible", "display": "contents", "opacity": "1", "width": 0, "height": 0,
+            "overlay": "true", "hit_tag": "div", "hit_testid": "xchatEmbedOverlays",
+            "hit_attrs": ["data-testid", "role", "BAD ATTR!"],
+            "text": "SECRET_OVERLAY",
+        },
+        {
+            "tag": "input", "type": "tel", "inputmode": "numeric", "autocomplete": "one-time-code",
+            "maxlength": "4", "role": "textbox", "contenteditable": "", "aria-hidden": "false",
+            "data-testid": "pin-code-input", "opacity": "0", "width": 0, "height": 0,
+            "value": "SECRET_PIN", "text": "SECRET_TEXT",
+        },
+        {"tag": "BAD TAG!", "type": "script"},
+    ])
+    assert rendered == (
+        "self:div(data-testid=pin-code-input-container,visibility=visible,display=contents,"
+        "opacity=1,width=0,height=0,overlay=true,hit_tag=div,hit_testid=xchatEmbedOverlays,"
+        "hit_attrs=data-testid+role),"
+        "input(type=tel,inputmode=numeric,autocomplete=one-time-code,role=textbox,"
+        "maxlength=4,contenteditable=true,aria-hidden=false,data-testid=pin-code-input,"
+        "opacity=0,width=0,height=0)"
+    )
+    assert "SECRET" not in rendered

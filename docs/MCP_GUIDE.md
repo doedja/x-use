@@ -352,6 +352,23 @@ style (max 4000 chars).
 Partial update; closes the warm session so changes take effect. `persona`
 sets the freeform persona text; pass an empty string to clear it.
 
+### import_account_cookies(account, cookies)
+
+A trusted sign-in client can refresh an existing account by sending a Cookie-Editor
+JSON array directly over MCP. Keep cookie values out of chat and disable request
+body logging on the client and any intermediaries.
+
+The array can contain up to 200 cookies and 65,536 bytes of compact UTF-8 JSON,
+including exporter metadata. Each domain must be `x.com` or `twitter.com`, with
+an optional leading dot. The file importer requires secure, unexpired `auth_token`
+and `ct0` cookies for X. It skips optional Twitter cookies and `auth_multi`.
+The result lists up to 20 skipped names and rules and gives the total skipped
+count. It never includes cookie values.
+
+The import replaces inline credentials, updates the account's cookie file and
+closes the warm session. Drafts, budgets and pauses stay intact. Use
+`resume_account_actions` separately after resolving the cause of a pause.
+
 ### set_account_active(account, active)
 
 Pause or resume an account without deleting it.
@@ -437,7 +454,8 @@ The same guide covers marketplace installation from the GitHub repository.
   key configuration, and proxy reachability, and exits non-zero on failure.
 - **Cookie expiry.** Symptoms: tools report the session is signed out or
   cookie status invalid in `get_account_health`. Re-export x.com cookies to a
-  JSON file and apply with `update_account(account, cookie_file=<path>)`.
+  JSON file and apply with `update_account(account, cookie_file=<path>)`, or
+  use `import_account_cookies` from a trusted sign-in client.
 - **Browser launch failure.** Run `x-use doctor` and check the selected
   Patchright or Playwright browser installation. For the default Patchright
   backend, install the matching browser with

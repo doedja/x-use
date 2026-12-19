@@ -19,7 +19,7 @@ def transition_document(*, header_delay=80, message_delay=240, retain_old=False,
     settings = json.dumps({"headerDelay": header_delay, "messageDelay": message_delay,
                            "retainOld": retain_old, "empty": empty,
                            "previous": PREVIOUS_ID, "selected": SELECTED_ID})
-    return '''<main><section data-testid="dm-inbox-panel">
+    return '''<main><section role="region" aria-label="Inbox" data-testid="dm-inbox-panel">
       <a href="/i/chat/10-30" id="select">Selected fixture</a></section>
       <section data-testid="dm-conversation-panel">
         <header data-testid="dm-conversation-header"><a href="/previous">Previous fixture</a></header>

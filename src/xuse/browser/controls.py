@@ -7,6 +7,7 @@ import asyncio
 import re
 from contextlib import asynccontextmanager
 
+from . import site
 from .errors import BrowserActionError, BrowserBlocked
 from .messaging import (
     _CONVERSATION,
@@ -358,9 +359,8 @@ class ControlsMixin:
         return card, target
 
     async def _verify_review(self, card, target, expected_text):
-        from .page import _SNAPSHOT
         await self._verify_action_target(card, target)
-        data = await card.evaluate(_SNAPSHOT)
+        data = await card.evaluate(site.SNAPSHOT)
         own = {str(h).lstrip('@').lower() for h in self.account.get('self_handles', [])}
         if str(data.get('handle') or '').lstrip('@').lower() not in own:
             raise BrowserActionError('ownership_unverified')
@@ -444,12 +444,12 @@ class ControlsMixin:
         async def observed():
             if await dialog.is_visible():
                 return False
-            from .page import _SNAPSHOT, status_id
+            from .page import status_id
             current = status_id(self.page.url)
             own = {str(h).lstrip('@').lower() for h in self.account.get('self_handles', [])}
             if current == target:
                 await self._verify_action_target(card, target)
-                data = await card.evaluate(_SNAPSHOT)
+                data = await card.evaluate(site.SNAPSHOT)
                 if data.get('text') == text and str(data.get('handle') or '').lstrip('@').lower() in own:
                     evidence.update(tweet_id=target, observed='same_post_updated_text')
                     return True

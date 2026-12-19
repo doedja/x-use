@@ -2,7 +2,7 @@
 import pytest
 
 from xuse.browser.errors import BrowserActionError
-from test_messaging import Browser, Node, Page
+from test_messaging import Browser, Node, Page, inbox_region
 
 
 @pytest.mark.asyncio
@@ -26,7 +26,7 @@ def inbox_browser():
             Node("Unknown", {"href": "/messages/10-30"}),
             Node("Unread", {"href": "/messages/10-40", "data-unread": "true"})]
     root = Node(children={'[data-testid="conversation"]': rows})
-    return Browser(Page(children={'[data-testid="DMInbox"]': [root]})), rows
+    return Browser(Page(children={**inbox_region(root)})), rows
 
 
 @pytest.mark.asyncio
@@ -86,7 +86,7 @@ async def test_scan_limit_does_not_claim_unread_absence_beyond_window():
     rows = [Node(str(i), {"href": f"/messages/10-{i}", "data-unread": "false"}) for i in range(200)]
     rows.append(Node("Unread beyond bound", {"href": "/messages/10-999", "data-unread": "true"}))
     root = Node(children={'[data-testid="conversation"]': rows})
-    browser = Browser(Page(children={'[data-testid="DMInbox"]': [root]}))
+    browser = Browser(Page(children={**inbox_region(root)}))
     result = await browser.get_inbox(inbox_filter="unread")
     assert result["empty"] and result["scan_truncated"] and result["partial"]
     assert result["scanned_count"] == 200 and result["truncated"]
@@ -150,7 +150,7 @@ async def test_context_scan_is_bounded_and_never_claims_complete_history():
 @pytest.mark.asyncio
 async def test_duplicate_inbox_conflicts_remain_unknown():
     browser, rows = inbox_browser()
-    root = browser.page.children['[data-testid="DMInbox"]'][0]
+    root = browser.page.children["inbox"][0]
     root.children['[data-testid="conversation"]'].append(Node("Conflicting", {"href": "/messages/10-40", "data-unread": "false"}))
     result = await browser.get_inbox(inbox_filter="unread")
     assert result["empty"] and result["unread_unknown_count"] == 2

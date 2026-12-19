@@ -1,10 +1,9 @@
 """New controls against intercepted native browser DOM; no live X writes."""
-import html
-
 import pytest
 
 from xuse.browser.errors import BrowserActionError
 from test_messaging_dom import app, native_browser, conversation as conversation_document  # noqa: F401
+from x_site import card
 
 pytestmark = pytest.mark.asyncio(loop_scope='module')
 URL = 'https://x.com/alice/status/123'
@@ -14,10 +13,8 @@ TOGGLES = [('bookmark_tweet', 'bookmark', 'removeBookmark'),
 
 
 def post(control='', script='', text='before', handle='alice', identifier='123'):
-    return f'''<article data-testid="tweet">
-      <a href="/{handle}/status/{identifier}"><time>Now</time></a>
-      <div data-testid="User-Name"><span>@{handle}</span></div>
-      <div data-testid="tweetText">{html.escape(text)}</div>{control}</article>{script}'''
+    # Bookmarks, menus and edits still use the previous client's labels.
+    return card(identifier, handle, text, controls=control, attrs='data-testid="tweet"') + script
 
 
 @pytest.mark.parametrize('action,before,after', TOGGLES)
@@ -54,10 +51,10 @@ async def test_toggle_target_and_outcome(app, action, before, after, state):
 
 def owned_post(mode, *, text='before', label=None, changed=False):
     option = label or ('Delete' if mode == 'delete' else 'Edit post')
-    composer = '<div contenteditable="true" data-testid="tweetTextarea_0">before</div><button data-testid="tweetButton" onclick="document.querySelector(\'[data-testid=tweetText]\').textContent=document.querySelector(\'[data-testid=tweetTextarea_0]\').innerText;document.querySelector(\'[role=dialog]\').hidden=true">Update</button>'
-    deletion = '<h2>Delete post?</h2><button data-testid="confirmationSheetConfirm" onclick="document.querySelector(\'article\').remove();document.querySelector(\'#toast\').hidden=false">Delete</button>'
+    composer = '<div contenteditable="true" data-testid="tweetTextarea_0">before</div><button data-testid="tweetButton" onclick="document.querySelector(\'[role=article] [id$=-text]\').textContent=document.querySelector(\'[data-testid=tweetTextarea_0]\').innerText;document.querySelector(\'[role=dialog]\').hidden=true">Update</button>'
+    deletion = '<h2>Delete post?</h2><button data-testid="confirmationSheetConfirm" onclick="document.querySelector(\'[role=article]\').remove();document.querySelector(\'#toast\').hidden=false">Delete</button>'
     control = '<button data-testid="caret" onclick="document.querySelector(\'[role=menu]\').hidden=false">More</button>'
-    mutation = "document.querySelector('[data-testid=tweetText]').textContent='changed';" if changed else ''
+    mutation = "document.querySelector('[role=article] [id$=-text]').textContent='changed';" if changed else ''
     return post(control, text=text) + f'''<div role="menu" hidden><button role="menuitem" onclick="{mutation}document.querySelector('[role=dialog]').hidden=false;this.parentElement.hidden=true">{option}</button></div>
       <div role="dialog" hidden>{deletion if mode == 'delete' else composer}</div>
       <div id="toast" data-testid="toast" hidden>Your post was deleted.</div>'''
@@ -73,7 +70,7 @@ async def test_owned_post_reviews(app, action, case):
                       label='Something else' if case == 'missing_feature' else None,
                       changed=case == 'changed_during_review')
     if case == 'no_evidence':
-        body = body.replace('Your post was deleted.', 'Unrelated toast').replace("document.querySelector('[data-testid=tweetText]').textContent=document.querySelector('[data-testid=tweetTextarea_0]').innerText;", '')
+        body = body.replace('Your post was deleted.', 'Unrelated toast').replace("document.querySelector('[role=article] [id$=-text]').textContent=document.querySelector('[data-testid=tweetTextarea_0]').innerText;", '')
     app.document('/alice/status/123', body)
     args = [URL, 'before'] + (['after'] if action == 'edit_tweet' else [])
     if case == 'success':
@@ -185,7 +182,7 @@ async def test_edited_version_new_id_requires_edit_notification(app, toast):
     app.adapter.account = {'self_handles': ['alice']}
     app.adapter.action_confirmation_timeout_ms = 200
     body = owned_post('edit')
-    transition = "document.querySelector('article a').href='/alice/status/456';history.replaceState({},'', '/alice/status/456');"
+    transition = "const post=document.querySelector('[role=article]');post.dataset.href='/alice/status/456';post.querySelector('[id$=-time]').setAttribute('href','/alice/status/456');history.replaceState({},'', '/alice/status/456');"
     if toast:
         transition += "document.querySelector('#toast').textContent='Your post has been edited.';document.querySelector('#toast').hidden=false;"
     body = body.replace("document.querySelector('[role=dialog]').hidden=true", transition + "document.querySelector('[role=dialog]').hidden=true")

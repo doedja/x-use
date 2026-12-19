@@ -11,7 +11,7 @@ pytestmark = pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize("sidebar_visible", [False, True])
 async def test_selected_chat_repeated_reads_do_not_navigate_or_click(app, sidebar_visible):
     path = "/i/chat/SelectedFixtureThread"
-    sidebar = '''<div data-testid="dm-inbox-panel">
+    sidebar = '''<div role="region" aria-label="Inbox" data-testid="dm-inbox-panel">
       <a href="/i/chat/SelectedFixtureThread" onclick="event.preventDefault();
         document.documentElement.dataset.rowClicks=String(Number(document.documentElement.dataset.rowClicks||0)+1)">
         Fixture person
@@ -35,7 +35,7 @@ async def test_selected_chat_repeated_reads_do_not_navigate_or_click(app, sideba
 def inbox_with_route(route="/i/chat/10-20", duplicate=False):
     row = f'<a href="{route}" class="row">Fixture person</a>'
     message = entry("Fixture history", "fixture-message", direction="incoming", modern=True)
-    return '''<main><section data-testid="dm-inbox-panel">''' + row * (2 if duplicate else 1) + '''</section>
+    return '''<main><section role="region" aria-label="Inbox" data-testid="dm-inbox-panel">''' + row * (2 if duplicate else 1) + '''</section>
       <section data-testid="chatConversation">Start a conversation</section></main><script>
       document.querySelectorAll('.row').forEach(row=>row.addEventListener('click',event=>{
         event.preventDefault();history.pushState(null,'',row.getAttribute('href'));

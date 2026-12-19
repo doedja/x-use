@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from . import site
 from .errors import BrowserActionError, BrowserBlocked
 
 
@@ -28,11 +29,6 @@ _HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
 _NON_PROFILE_ROUTES = {"home", "messages", "settings", "compose", "explore", "search", "notifications", "i", "login", "logout", "tos", "privacy"}
 _VISIBLE_HANDLE = re.compile(r"^@[A-Za-z0-9_]{1,15}$")
 _MESSAGE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
-_INBOX = (
-    '[data-testid="DMInbox"], [data-testid="conversationList"], '
-    '[data-testid="chatConversationList"], [data-testid="chat-conversation-list"]'
-    ', [data-testid="dm-inbox-panel"]'
-)
 _CONVERSATION_ROWS = (
     '[data-testid="conversation"], [data-testid="conversation-item"], '
     '[data-testid="chatConversationItem"], [data-testid="DMConversationItem"], '
@@ -1404,7 +1400,7 @@ class MessagingMixin:
         if not ready_route:
             try:
                 conversation_url(self.page.url)
-                ready_route = bool(await self._visible(self.page.locator(_INBOX)))
+                ready_route = bool(await self._visible(site.chat_inbox(self.page)))
             except ValueError:
                 pass
         # Reusing the live SPA keeps the owner's unlocked encryption state.
@@ -1569,7 +1565,7 @@ class MessagingMixin:
         native_filter = "unread" if inbox_filter == "unread" else "all"
         native = await self._native_inbox_menu(native_filter)
         await self._wait_messaging_view()
-        roots = await self._visible(self.page.locator(_INBOX))
+        roots = await self._visible(site.chat_inbox(self.page))
         if len(roots) > 1:
             raise await self._dom_error("unsupported_dom", "prepare_inbox_multiple_roots", root_count=len(roots))
         return roots[0] if roots else self.page, _CONVERSATION_ROWS, native_filter if native else None, self.page.url
@@ -1600,7 +1596,7 @@ class MessagingMixin:
     async def _inbox_snapshot(self, scope: Any = None, *, row_selector: str = _CONVERSATION_ROWS,
                               folder: str = "inbox") -> tuple[list[dict[str, Any]], bool]:
         if scope is None:
-            roots = await self._visible(self.page.locator(_INBOX))
+            roots = await self._visible(site.chat_inbox(self.page))
             if len(roots) > 1:
                 raise await self._dom_error("unsupported_dom", "inbox_snapshot_multiple_roots", root_count=len(roots))
             scope = roots[0] if len(roots) == 1 else self.page
@@ -1690,6 +1686,26 @@ class MessagingMixin:
             "unread_unknown_count": sum(row["unread"] is None for row in rows),
             "empty": not selected, "empty_scope": "matching_visible_conversation_summaries",
         }
+
+    @_safe_dom_errors("read_failed")
+    async def get_chat_status(self) -> dict[str, Any]:
+        """Report the chat start page without opening or reading a conversation."""
+        await self.navigate("https://x.com/i/chat")
+        deadline = asyncio.get_running_loop().time() + getattr(self, "page_ready_timeout_ms", site.PAGE_READY_TIMEOUT_MS) / 1000
+        while True:
+            await self._messaging_blocked()
+            roots = await self._visible(site.chat_inbox(self.page))
+            if len(roots) == 1:
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                raise await self._dom_error("unsupported_dom", "chat_inbox_region", root_count=len(roots))
+            await asyncio.sleep(0.1)
+        inbox, link = roots[0], site.chat_link(self.page)
+        label = await link.get_attribute("aria-label") if await link.count() == 1 else None
+        return {"inbox_visible": True,
+                "new_message_available": await self._any_visible(site.chat_new_message(inbox)),
+                "search_available": await self._any_visible(site.chat_search(inbox)),
+                "unread_conversations": site.unread_chats(label), "source": "browser_dom"}
 
     @_safe_dom_errors("read_failed")
     async def get_inbox(self, limit: int = 20, *, inbox_filter: str = "all",
@@ -3403,7 +3419,7 @@ class MessagingMixin:
                     break
                 if len(standard) > 1:
                     raise await self._dom_error("unsupported_dom", "unlock_multiple_pin_inputs", input_count=len(standard))
-                if not gate_pending and await self._visible(self.page.locator(_INBOX)):
+                if not gate_pending and await self._visible(site.chat_inbox(self.page)):
                     # The inbox shell remains mounted behind the recovery gate.
                     # Require rendered rows or an explicit empty state, and keep
                     # waiting if its PIN prompt appears during these DOM reads.

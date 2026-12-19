@@ -9,6 +9,8 @@ from xuse.browser.page import XBrowser, tweet_from_snapshot
 from test_messaging_dom import app, native_browser  # noqa: F401
 from test_profile_dom import PROFILE, post
 from test_target_action_dom import card
+from x_site import embedded, image
+import x_site
 
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
@@ -28,7 +30,7 @@ async def test_repeated_profile_reads_and_posts_reuse_proven_document(app):
 
 
 async def test_post_read_thread_and_like_reuse_proven_document(app):
-    app.document("/person/status/123", '<main data-testid="primaryColumn">' + card("123") + '</main>')
+    app.document("/person/status/123", '<main>' + card("123") + '</main>')
     await app.adapter.get_tweet(URL)
     await app.adapter.get_thread(URL, 1)
     result = await app.adapter.like(URL)
@@ -63,24 +65,24 @@ async def test_same_origin_wrong_status_redirect_cannot_supply_target(app):
 
 
 async def test_quote_only_target_is_ineligible_for_direct_post_read(app):
-    app.document("/person/status/123", card("456").replace('</article>', '<div data-testid="quoteTweet">' + card("123") + '</div></article>'))
+    app.document("/person/status/123", card("456", attachments=embedded("123", "person")))
     with pytest.raises(BrowserActionError, match="tweet_not_found"):
         await app.adapter.get_tweet(URL)
 
 
 async def test_public_collect_excludes_hidden_sidebar_quote_and_promoted_cards(app):
     body = post("alice", "124", "Own")
-    body += post("alice", "125", "Hidden").replace('<article ', '<article hidden ')
+    body += post("alice", "125", "Hidden", attrs="hidden")
     body += '<aside>' + post("alice", "126", "Sidebar") + '</aside>'
-    body += post("bob", "127", "Outer").replace('</article>', '<div data-testid="quoteTweet">' + post("alice", "128", "Quote") + '</div></article>')
-    body += '<div data-testid="placementTracking">' + post("alice", "129", "Ad") + '</div>'
+    body += post("bob", "127", "Outer", attachments=embedded("128", "alice", "Quote"))
+    body += post("alice", "129", "Ad", part='<span id="_p_-promoted">Ad</span>')
     app.document("/alice", PROFILE + body)
     result = await app.adapter.get_profile_posts("alice", limit=10)
     assert [tweet.tweet_id for tweet in result["posts"]] == ["124"]
 
 
 async def test_synthetic_sequence_measures_navigation_count_and_latency(app, record_property):
-    app.document("/person/status/123", '<main data-testid="primaryColumn">' + card("123") + '</main>')
+    app.document("/person/status/123", '<main>' + card("123") + '</main>')
     started = time.perf_counter()
     for _ in range(4):
         await app.adapter.get_tweet(URL)
@@ -95,7 +97,7 @@ async def test_same_url_wrong_dom_recovers_with_one_read_navigation(app, kind):
     if kind == "post":
         app.document("/person/status/123", card("123"))
         read = lambda: app.adapter.get_tweet(URL)
-        selector, replacement = "article", card("456")
+        selector, replacement = "[role=article]", card("456")
     else:
         app.document("/alice", PROFILE)
         read = lambda: app.adapter.get_profile("alice")
@@ -115,7 +117,7 @@ async def test_wrong_content_at_same_requested_url_fails_after_fresh_load(app):
 
 
 async def test_hidden_first_card_does_not_mask_visible_exact_post(app):
-    app.document("/person/status/123", card("456").replace('<article ', '<article hidden ') + card("123"))
+    app.document("/person/status/123", card("456").replace('role="article"', 'role="article" hidden') + card("123"))
     original = app.adapter._wait_visible
 
     async def short_wait(locator, timeout_ms=10000):
@@ -127,7 +129,7 @@ async def test_hidden_first_card_does_not_mask_visible_exact_post(app):
 
 
 async def test_hidden_first_card_does_not_mask_profile_posts(app):
-    app.document("/alice", PROFILE + post("alice", "125", "Hidden").replace('<article ', '<article hidden ') + post("alice", "124", "Visible"))
+    app.document("/alice", PROFILE + post("alice", "125", "Hidden", attrs="hidden") + post("alice", "124", "Visible"))
     original = app.adapter._wait_visible
 
     async def short_wait(locator, timeout_ms=10000):
@@ -186,7 +188,7 @@ async def test_profile_scroll_invalidates_reuse_and_preserves_initial_read_windo
 async def test_profile_media_tab_uses_fresh_content_when_header_cannot_prove_selected_feed(app):
     app.document("/alice/media", PROFILE + post("alice", "124", "Media tab content"))
     await app.adapter.get_profile_posts("alice", feed="media", limit=1)
-    await app.page.locator("article").evaluate("(node, replacement) => node.outerHTML=replacement", post("alice", "125", "Different feed content"))
+    await app.page.locator("[role=article]").evaluate("(node, replacement) => node.outerHTML=replacement", post("alice", "125", "Different feed content"))
     result = await app.adapter.get_profile_posts("alice", feed="media", limit=1)
     assert result["posts"][0].tweet_id == "124"
     assert len(documents(app)) == 2
@@ -254,18 +256,22 @@ async def test_real_dom_fixture_preserves_primary_permalink_and_ignores_quoted_t
     try:
         page = await context.new_page()
         await page.route("**/*", lambda route: route.abort())
-        await page.set_content('''<article data-testid="tweet">
-          <div data-testid="User-Name"><span>Person</span><span>@person</span></div>
-          <a href="/person/status/1234"><time datetime="2026-10-08T12:00:00Z">Today</time></a>
-          <div data-testid="tweetText">Original text</div>
-          <div role="link"><a href="/quoted/status/123"><time>Yesterday</time></a>
-            <div data-testid="tweetText">Quoted text</div></div>
-          <button data-testid="like">1.2K</button>
-          <a href="/person/status/1234/analytics">42</a>
-        </article>''')
+        shown = '<span>Read </span><span><a href="https://t.co/x" title="https://example.test/guide">example.test/guide</a></span>'
+        await page.set_content(x_site.card(
+            "2000000000000000000", "person", text_html=shown, name="@notahandle", counts=(0, 1050, 13497),
+            author_extra='<a aria-label="Employer" href="/employer"><img alt="Employer"></a>',
+            attachments=image("https://x.com/own.jpg") + x_site.embedded("123", "quoted", "Quoted text")))
         snapshots = await XBrowser(page)._snapshots()
         tweet = tweet_from_snapshot(snapshots[0])
-        assert tweet.tweet_id == "1234" and tweet.text_content == "Original text"
-        assert tweet.like_count == 1200 and tweet.view_count == 42
+        assert tweet.tweet_id == "2000000000000000000" and tweet.text_content == "Read example.test/guide"
+        assert snapshots[0]["expanded_text"] == "Read https://example.test/guide"
+        assert tweet.user_handle == "@person" and tweet.user_name == "@notahandle" and tweet.user_is_verified
+        # The button's name is exact where the visible "1k" is rounded.
+        assert (tweet.reply_count, tweet.retweet_count, tweet.like_count) == (0, 1050, 13497)
+        assert tweet.view_count is None
+        assert [(str(item.url), item.alt_text) for item in tweet.media] == [("https://x.com/own.jpg", None)]
+        assert str(tweet.profile_image_url) == "https://x.com/avatar.jpg"
+        # The card shows "8h". The ID carries the exact time.
+        assert tweet.created_at.isoformat() == "2025-12-14T00:28:52.860000+00:00"
     finally:
         await context.close()

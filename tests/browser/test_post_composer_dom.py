@@ -1,78 +1,123 @@
-"""Native standalone posts select the innermost verified visible composer."""
+"""Standalone posts use the one post window, never the inline field behind it."""
 import pytest
 
 from xuse.browser.errors import BrowserActionError
 from test_messaging_dom import app, native_browser  # noqa: F401
+from x_site import INLINE_COMPOSER, card, compose_window, notice, notices
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
+TEXT = "Reviewed standalone post"
 
 
-def nested_post(*, hidden_outer=True, duplicate=False, human_draft=False, duplicate_textbox=False):
-    outer = ' style="visibility:hidden"' if hidden_outer else ''
-    inner = ' style="visibility:visible"' if hidden_outer else ''
-    draft = "Human draft" if human_draft else ""
-    return '''<div role="dialog" id="outer"''' + outer + '''>
-      <div role="dialog" id="composer"''' + inner + '''>
-        <div contenteditable="true" data-testid="tweetTextarea_0" id="text">''' + draft + '''</div>
-        <button data-testid="tweetButton" disabled>Post</button>
-      </div></div><script>
-      const field=document.querySelector('#text');const button=document.querySelector('[data-testid=tweetButton]');
-      field.addEventListener('input',()=>button.disabled=false);
-      button.addEventListener('click',()=>{
-        document.documentElement.dataset.sendClicks='1';document.documentElement.dataset.submittedText=field.innerText;
-        document.querySelector('#outer').remove();const toast=document.createElement('div');toast.dataset.testid='toast';
-        toast.innerHTML='Your post was sent <a href="/fixture/status/124">View</a>';document.body.append(toast);
-      });
-      ''' + ("document.body.append(document.querySelector('#outer').cloneNode(true));" if duplicate else "") + '''
-      ''' + ("field.after(field.cloneNode(true));" if duplicate_textbox else "") + '''
-      </script>'''
+def page(window=None, *, behind="", shown=""):
+    return "<main>" + INLINE_COMPOSER + behind + "</main>" + notices(shown) + (compose_window() if window is None else window)
 
 
-@pytest.mark.parametrize("hidden_outer", [True, False])
-async def test_redirected_post_uses_visible_inner_composer_and_submits_once(app, hidden_outer):
-    app.document("/compose/tweet", nested_post(hidden_outer=hidden_outer) +
-                 "<script>history.replaceState({}, '', '/compose/post');</script>")
-    result = await app.adapter.post("Reviewed standalone post")
+async def inline_text(app):
+    return await app.page.locator("#inline textarea").input_value()
+
+
+async def test_post_uses_the_window_and_submits_once(app):
+    app.document("/compose/post", page())
+    result = await app.adapter.post(TEXT)
     assert result["success"] and result["evidence"]["tweet_id"] == "124"
+    assert result["evidence"]["observed"] == "submission_toast_and_new_permalink"
     assert await app.clicks() == 1
-    assert await app.page.locator("html").get_attribute("data-submitted-text") == "Reviewed standalone post"
+    assert await app.page.locator("html").get_attribute("data-submitted-text") == TEXT
+    assert await inline_text(app) == ""
 
 
-async def test_native_nonvisible_outer_matches_live_visibility_and_breaks_first_role_wait(app):
-    # A zero-size outer dialog remains in the role query while its positioned
-    # inner dialog is visible. ClientRects length alone misses this distinction.
-    body = nested_post(hidden_outer=False).replace(
-        'id="outer"', 'id="outer" style="width:0;height:0"').replace(
-        'id="composer"', 'id="composer" style="position:fixed;top:20px;left:20px;width:350px;min-height:150px"')
-    app.document("/compose/tweet", body +
-                 "<script>history.replaceState({}, '', '/compose/post');</script>")
-    await app.page.goto("https://x.com/compose/tweet")
-    roles = app.page.get_by_role("dialog")
-    assert await roles.count() == 2
-    assert [await roles.nth(index).is_visible() for index in range(2)] == [False, True]
-    with pytest.raises(BrowserActionError, match="unsupported_dom"):
-        await app.adapter._wait_visible(roles, timeout_ms=200)
-    assert await app.page.locator("#text").inner_text() == ""
-    assert await app.clicks() == 0
+async def test_window_drawn_late_is_waited_for(app):
+    app.document("/compose/post", page(compose_window(hidden=True)) +
+                 "<script>setTimeout(() => document.querySelector('#window').hidden=false, 600)</script>")
+    assert (await app.adapter.post(TEXT))["success"]
+    assert await app.clicks() == 1
 
 
-@pytest.mark.parametrize("option,reason", [("duplicate", "unsupported_dom"),
-                                         ("duplicate_textbox", "unsupported_dom"),
-                                         ("human_draft", "composer_not_empty")])
-async def test_ambiguous_or_nonempty_standalone_composer_never_types_or_submits(app, option, reason):
-    app.document("/compose/tweet", nested_post(**{option: True}))
+@pytest.mark.parametrize("window,reason", [
+    (compose_window() + compose_window(identity="second"), "unsupported_dom"),
+    (compose_window().replace("</textarea></div>", '</textarea></div><div data-compose-post-id="post-1"><textarea></textarea></div>'), "unsupported_dom"),
+    (compose_window(draft="Human draft"), "composer_not_empty"),
+    ("", "unsupported_dom"),
+])
+async def test_ambiguous_missing_or_used_window_never_types_or_submits(app, window, reason):
+    app.document("/compose/post", page(window))
     with pytest.raises(BrowserActionError, match=reason):
-        await app.adapter.post("Reviewed standalone post")
+        await app.adapter.post(TEXT)
     assert await app.clicks() == 0
-    assert "Reviewed standalone post" not in await app.page.locator("body").inner_text()
+    fields = app.page.locator("textarea")
+    assert TEXT not in [await fields.nth(index).input_value() for index in range(await fields.count())]
 
 
-async def test_standalone_post_route_change_after_typing_stops_before_policy_and_submit(app):
-    app.document("/compose/tweet", nested_post() + '''<script>
-      document.querySelector('#text').addEventListener('input',()=>history.replaceState({}, '', '/home'));
-      </script>''')
+async def test_route_change_after_typing_stops_before_policy_and_submit(app):
+    app.document("/compose/post", page(compose_window(on_input="history.replaceState({}, '', '/home');")))
     policy_checks = []
     app.adapter.action_validator = lambda: policy_checks.append(True)
     with pytest.raises(BrowserActionError, match="unsupported_dom"):
-        await app.adapter.post("Reviewed standalone post")
+        await app.adapter.post(TEXT)
     assert policy_checks == [] and await app.clicks() == 0
+
+
+async def test_text_changed_by_the_page_is_left_alone_and_not_sent(app):
+    app.document("/compose/post", page(compose_window(on_input="if (field.value === " + repr(TEXT) + ") field.value += ' extra';")))
+    with pytest.raises(BrowserActionError, match="unsupported_dom"):
+        await app.adapter.post(TEXT)
+    assert await app.clicks() == 0
+    assert await app.page.locator("#window textarea").input_value() == TEXT + " extra"
+
+
+async def test_post_button_that_stays_off_is_not_clicked(app):
+    app.adapter.action_confirmation_timeout_ms = 200
+    app.document("/compose/post", page(compose_window(on_input="return;").replace(
+        "button.setAttribute('aria-disabled', String(!field.value.trim()))", "0")))
+    with pytest.raises(BrowserActionError, match="send_disabled"):
+        await app.adapter.post(TEXT)
+    assert await app.clicks() == 0
+
+
+@pytest.mark.parametrize("sent,path", [
+    ("", "/fixtureowner/status/124"), ("Your post was not sent", "/fixtureowner/status/124"),
+    ("Your post was sent", "/fixtureowner/status/123"),
+])
+async def test_no_new_sent_notice_means_outcome_unknown_after_one_click(app, sent, path):
+    app.adapter.action_confirmation_timeout_ms = 300
+    shown = notice("Your post was sent", "/fixtureowner/status/123")
+    app.document("/compose/post", page(compose_window(sent=sent, sent_path=path), shown=shown))
+    with pytest.raises(BrowserActionError, match="outcome_unknown"):
+        await app.adapter.post(TEXT)
+    assert await app.clicks() == 1
+
+
+async def test_older_sent_notice_cannot_vouch_for_another_notice(app):
+    app.adapter.action_confirmation_timeout_ms = 300
+    shown = notice("Your post was sent", "/fixtureowner/status/123")
+    app.document("/compose/post", page(compose_window(sent="Someone replied"), shown=shown))
+    with pytest.raises(BrowserActionError, match="outcome_unknown"):
+        await app.adapter.post(TEXT)
+
+
+@pytest.mark.parametrize("owner,age_seconds,confirmed", [
+    ("fixtureowner", 0, True), ("fixtureowner", 86400, False), ("someoneelse", 0, False),
+])
+async def test_timeline_card_confirms_only_a_fresh_own_post(app, owner, age_seconds, confirmed):
+    """The real card shows links shortened, with the full address in the title."""
+    import json
+    import time
+
+    identifier = (int((time.time() - age_seconds) * 1000) - 1288834974657) << 22
+    text = "Docs are up at https://docs.example.test/start/here today"
+    shown = ('<span>Docs are up at </span><span><a href="https://t.co/x" title="https://docs.example.test/start/here/">'
+             'docs.example.test/sta…</a></span><span> today</span>')
+    added = json.dumps(card(identifier, owner, text_html=shown))
+    app.adapter.account = {"self_handles": ["FixtureOwner"]}
+    app.adapter.action_confirmation_timeout_ms = 600
+    app.document("/compose/post", page(compose_window(
+        sent="", on_send=f"document.querySelector('main').insertAdjacentHTML('beforeend', {added});")))
+    if confirmed:
+        result = await app.adapter.post(text)
+        assert result["evidence"]["tweet_id"] == str(identifier)
+        assert result["evidence"]["observed"] == "new_own_permalink_and_text"
+    else:
+        with pytest.raises(BrowserActionError, match="outcome_unknown"):
+            await app.adapter.post(text)
+    assert await app.clicks() == 1

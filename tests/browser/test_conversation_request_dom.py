@@ -81,7 +81,7 @@ def request_spa_document(*, has_other=True, duplicate_request=False, selection="
         return {wrap,row};
       };
       const render=()=>{
-        shadow.innerHTML='<style>[hidden]{display:none!important} textarea{display:block;width:300px;height:60px}</style><div data-testid="dm-container"><section data-testid="dm-inbox-panel"></section><div id="detail"></div></div>';
+        shadow.innerHTML='<style>[hidden]{display:none!important} textarea{display:block;width:300px;height:60px}</style><div data-testid="dm-container"><section role="region" aria-label="Inbox" data-testid="dm-inbox-panel"></section><div id="detail"></div></div>';
         const panel=shadow.querySelector('[data-testid="dm-inbox-panel"]');
         const makeListRow=(id,t)=>{
           const isReq=t.folder!=='inbox';
@@ -668,7 +668,7 @@ def embed_load_error_document(
       const cfg=CFG;
       const shadow=document.querySelector('#chat-host').attachShadow({mode:'open'});
       const renderInbox=()=>{
-        shadow.innerHTML='<section data-testid="dm-inbox-panel">' +
+        shadow.innerHTML='<section role="region" aria-label="Inbox" data-testid="dm-inbox-panel">' +
           (cfg.folderError ? '<button data-testid="dm-inbox-dropdown-trigger">All</button>' : '') +
           '<div data-testid="dm-conversation-list">' +
           '<div data-testid="dm-conversation-item-10:20"><a href="/i/chat/10-20">Alice\\nMain inbox note</a></div>' +

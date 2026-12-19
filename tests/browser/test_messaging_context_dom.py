@@ -14,7 +14,7 @@ pytestmark = pytest.mark.asyncio(loop_scope="module")
     ("unread", False, ["10-40"]),
 ])
 async def test_native_filter_and_priority_do_not_open_or_mark_conversations(app, inbox_filter, unread_first, ids):
-    app.document("/messages", '''<section data-testid="DMInbox">
+    app.document("/messages", '''<section role="region" aria-label="Inbox">
       <a data-testid="conversation" href="/messages/10-20" data-unread="false">Alice hello</a>
       <a data-testid="conversation" href="/messages/10-30">Bob hello</a>
       <a data-testid="conversation" href="/messages/10-40" data-unread="true">Carol hello</a>
@@ -22,13 +22,13 @@ async def test_native_filter_and_priority_do_not_open_or_mark_conversations(app,
       document.querySelectorAll('a').forEach(a=>a.onclick=e=>{
         e.preventDefault();a.dataset.unread='false';document.documentElement.dataset.rowClicks='1';});</script>''')
     await app.page.goto("https://x.com/messages")
-    before = await app.page.locator('[data-testid="DMInbox"]').inner_html()
+    before = await app.page.locator('[aria-label="Inbox"]').inner_html()
     result = await app.adapter.get_inbox(3, inbox_filter=inbox_filter, unread_first=unread_first)
     assert [row["conversation_id"] for row in result["conversations"]] == ids
     assert result["unread_unknown_count"] == 1 and result["partial"]
     limited = await app.adapter.search_conversations("hello", 1, inbox_filter="unread")
     assert limited["conversations"][0]["conversation_id"] == "10-40"
-    assert await app.page.locator('[data-testid="DMInbox"]').inner_html() == before
+    assert await app.page.locator('[aria-label="Inbox"]').inner_html() == before
     assert await app.page.locator("html").get_attribute("data-row-clicks") == "0"
     assert app.page.url == "https://x.com/messages"
     assert [r[1] for r in app.requests if r[2] == "document"] == ["/messages"]
@@ -63,12 +63,12 @@ async def test_native_receipts_conflicts_and_duplicate_ids_remain_unknown(app):
 async def test_native_inbox_bound_and_conflicting_duplicate_never_claim_complete_unread_coverage(app):
     rows = ''.join(f'<a data-testid="conversation" href="/messages/10-{i}" data-unread="false">Read</a>' for i in range(200))
     rows += '<a data-testid="conversation" href="/messages/10-999" data-unread="true">Unread outside bound</a>'
-    app.document("/messages", '<section data-testid="DMInbox">' + rows + '</section>')
+    app.document("/messages", '<section role="region" aria-label="Inbox">' + rows + '</section>')
     await app.page.goto("https://x.com/messages")
     result = await app.adapter.get_inbox(inbox_filter="unread")
     assert result["empty"] and result["scan_truncated"] and result["partial"]
     assert result["scanned_count"] == 200
-    await app.page.locator('[data-testid="DMInbox"]').evaluate('root => root.innerHTML = \'<a data-testid="conversation" href="/messages/10-20" data-unread="true">Unread</a><a data-testid="conversation" href="/messages/10-20" data-unread="false">Read conflict</a>\'')
+    await app.page.locator('[aria-label="Inbox"]').evaluate('root => root.innerHTML = \'<a data-testid="conversation" href="/messages/10-20" data-unread="true">Unread</a><a data-testid="conversation" href="/messages/10-20" data-unread="false">Read conflict</a>\'')
     result = await app.adapter.get_inbox(inbox_filter="unread")
     assert result["empty"] and result["unread_unknown_count"] == 1
 

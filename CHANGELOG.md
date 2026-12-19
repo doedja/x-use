@@ -10,6 +10,28 @@ project follows [semantic versioning](https://semver.org/). See
 
 ## [Unreleased]
 
+### Changed
+
+- X replaced its web client and dropped the `data-testid` labels. The signed-in
+  check, post reading (home, search, a post, its thread), standalone posts,
+  replies and threads now find things by role, accessible name and X's new
+  attributes. All of those locators are in `xuse/browser/site.py`, and they
+  expect an English interface. The previous client is no longer supported for
+  these parts. Still on the old labels: like, repost, follow, bookmarks, post
+  menu (edit, delete), profile header, notifications, analytics, and opening,
+  reading or sending in a conversation.
+- The signed-in check waits up to 45 s for the first draw, as do the first post
+  and the post window. It compares the handle in the account menu with
+  `self_handles` and returns `account_mismatch` when another account is signed
+  in. A redirect to `/` reads as `login_required`.
+- The page shows only an age such as "8h", so `created_at` now comes from the
+  post ID, which carries the exact time.
+- A post card confirms a send only when its ID is from after the click, so an
+  older identical post that loads late is not mistaken for the new one. Links
+  are compared by their full address, because X shortens them on the page.
+- The text in the post window must still equal the reviewed text right before
+  the click.
+
 ### Fixed
 
 - Opening a conversation by numeric ID on `/i/chat` now searches the native

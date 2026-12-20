@@ -79,8 +79,8 @@ async def test_native_owner_change_during_navigation_refuses_data(app):
 
 async def test_native_eligible_unknown_dashboard_reports_unsupported(app):
     setup(app)
-    app.document("/i/jf/creators/studio", owner_nav() + '''<button>Analytics</button><script>
-      document.querySelector('button:not([data-testid])').onclick=()=>{
+    app.document("/i/jf/creators/studio", owner_nav() + '''<button id="analytics">Analytics</button><script>
+      document.querySelector('#analytics').onclick=()=>{
         history.pushState(null,'','/i/jf/creators/analytics');
         document.body.insertAdjacentHTML('beforeend','<section><h1>Analytics</h1><p>Impressions 999</p></section>');};</script>''')
     await app.page.goto("https://x.com/i/jf/creators/studio")
@@ -106,8 +106,8 @@ async def test_native_other_blocks_never_navigate_to_analytics(app, route, body,
 async def test_native_known_inbox_pin_route_allows_readonly_analytics_navigation(app):
     setup(app)
     app.document("/i/chat/pin/recovery", owner_nav() + '<p>Enter Passcode</p>')
-    app.document("/i/jf/creators/studio", owner_nav() + '''<button>Analytics</button><script>
-      document.querySelector('button:not([data-testid])').onclick=()=>location.href='/i/jf/creators/analytics_paywall';</script>''')
+    app.document("/i/jf/creators/studio", owner_nav() + '''<button id="analytics">Analytics</button><script>
+      document.querySelector('#analytics').onclick=()=>location.href='/i/jf/creators/analytics_paywall';</script>''')
     app.document("/i/jf/creators/analytics_paywall", paywall())
     await app.page.goto("https://x.com/i/chat/pin/recovery")
     result = await app.adapter.get_account_analytics()

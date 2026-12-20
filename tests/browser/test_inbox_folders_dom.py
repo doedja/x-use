@@ -40,7 +40,7 @@ def inbox_document(*, folder="inbox", info=False, selection="all", hidden_icon=F
         a.onclick=e=>{e.preventDefault();document.documentElement.dataset.rowClicks='1';history.pushState(null,'',a.href);};container.append(a);return container;
       };
       const render=()=>{
-        shadow.innerHTML='<style>[hidden]{display:none!important}svg{width:8px;height:8px}</style><section data-testid="dm-inbox-panel"></section>';
+        shadow.innerHTML='<style>[hidden]{display:none!important}svg{width:8px;height:8px}</style><section role="region" aria-label="Inbox" data-testid="dm-inbox-panel"></section>';
         const panel=shadow.querySelector('section');
         if(folder==='inbox'){
           const trigger=document.createElement('button');trigger.dataset.testid='dm-inbox-dropdown-trigger';trigger.textContent=selection==='unread'?'Unread':'All';panel.append(trigger);

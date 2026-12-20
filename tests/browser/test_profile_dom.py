@@ -3,6 +3,7 @@ import pytest
 
 from xuse.browser.errors import BrowserActionError
 from test_messaging_dom import app, native_browser  # noqa: F401
+from x_site import card
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -14,11 +15,8 @@ PROFILE = '''<div data-testid="UserName"><span>Alice</span><span>@alice</span><s
   <button data-testid="sendDMFromProfile" aria-label="Message">Message</button>'''
 
 
-def post(author, identifier, text):
-    return f'''<article data-testid="tweet">
-      <div data-testid="User-Name"><span>Person</span><span>@{author}</span></div>
-      <a href="/{author}/status/{identifier}"><time datetime="2026-10-09T00:00:00Z">Now</time></a>
-      <div data-testid="tweetText">{text}</div></article>'''
+def post(author, identifier, text, **options):
+    return card(identifier, author, text, **options)
 
 
 async def test_profile_context_filters_reposts_and_reuses_current_document(app):

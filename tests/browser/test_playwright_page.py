@@ -1,9 +1,10 @@
-import asyncio
+import time
 
 import pytest
 
+from xuse.browser import site
 from xuse.browser.errors import BrowserActionError, BrowserBlocked, SessionError
-from xuse.browser.page import XBrowser, status_id, tweet_from_snapshot, validate_x_url
+from xuse.browser.page import XBrowser, posted_at, status_id, tweet_from_snapshot, validate_x_url
 
 
 @pytest.mark.parametrize("url", [
@@ -75,12 +76,8 @@ class Locator:
     async def evaluate(self, _):
         return self.snapshot
 
-    def get_by_test_id(self, key):
-        if key == "like":
-            return self.page.like
-        if key == "unlike":
-            return self.page.unlike
-        return Locator(self.page, key)
+    def and_(self, other):
+        return self
 
     def locator(self, key):
         if key.startswith('[data-testid="like"]:not('):
@@ -88,9 +85,6 @@ class Locator:
         if key.startswith('[data-testid="unlike"]:not('):
             return self.page.unlike
         return Locator(self.page, key)
-
-    def filter(self, **kwargs):
-        return self
 
 
 class Page:
@@ -112,12 +106,15 @@ class Page:
         return type("Response", (), {"status": self.response_status})()
 
     def locator(self, key):
-        if key == 'article[data-testid="tweet"]':
+        if key in (site.CARD, site.CARD + ':visible'):
             return Locator(self, key, bool(self.cards), children=self.cards)
         return Locator(self, key)
 
     def get_by_test_id(self, key):
-        return Locator(self, key, key == "SideNav_AccountSwitcher_Button")
+        return Locator(self, key)
+
+    def get_by_role(self, role, **kwargs):
+        return Locator(self, role)
 
     def get_by_text(self, *args, **kwargs):
         return Locator(self, "text")
@@ -188,17 +185,24 @@ def test_unknown_error_reason_is_sanitized_for_both_message_and_structure():
 
 
 @pytest.mark.asyncio
-async def test_submission_confirmation_requires_new_exact_text_and_known_own_author():
-    page = Page([{"status_url": "/person/status/123", "text": "Reviewed message", "handle": "@person"}])
+async def test_submission_confirmation_requires_fresh_own_post_with_exact_text():
+    now = time.time()
+    identifier = str((int(now * 1000) - 1288834974657) << 22)
+    page = Page([{"status_url": "/person/status/" + identifier, "text": "Reviewed message", "handle": "@person"}])
     browser = XBrowser(page, account={"self_handles": ["person"]})
-    result = await browser._observe_submission({"122"}, "Reviewed message", "post")
-    assert result["success"] and result["evidence"]["tweet_id"] == "123"
+    result = await browser._observe_submission({"122"}, "Reviewed message", "post", submitted_at=now)
+    assert result["success"] and result["evidence"]["tweet_id"] == identifier
     browser.action_confirmation_timeout_ms = 1
-    with pytest.raises(BrowserActionError, match="outcome_unknown"):
-        await browser._observe_submission({"123"}, "Reviewed message", "post")
-    browser.account = {"self_handles": ["other"]}
-    with pytest.raises(BrowserActionError, match="outcome_unknown"):
-        await browser._observe_submission(set(), "Reviewed message", "post")
+    for before, text, submitted_at, own in [
+        ({identifier}, "Reviewed message", now, ["person"]),
+        (set(), "Another message", now, ["person"]),
+        (set(), "Reviewed message", now + 600, ["person"]),
+        (set(), "Reviewed message", now, ["other"]),
+        (set(), "Reviewed message", now, []),
+    ]:
+        browser.account = {"self_handles": own}
+        with pytest.raises(BrowserActionError, match="outcome_unknown"):
+            await browser._observe_submission(before, text, "post", submitted_at=submitted_at)
 
 
 def test_snapshot_rejects_conflicting_permalink_author_and_handles_bad_media():
@@ -208,3 +212,17 @@ def test_snapshot_rejects_conflicting_permalink_author_and_handles_bad_media():
         {"type": "image", "url": "https://x.com/valid.jpg"},
     ]})
     assert [str(item.url) for item in result.media] == ["https://x.com/valid.jpg"]
+
+
+def test_creation_time_comes_from_the_id_only_when_the_id_carries_one():
+    assert posted_at("2000000000000000000").isoformat() == "2025-12-14T00:28:52.860000+00:00"
+    assert posted_at("123") is None
+    assert posted_at("9" * 40) is None
+
+
+@pytest.mark.parametrize("label,count", [
+    ("Chat (1 unread conversation)", 1), ("Chat (12 unread conversations)", 12),
+    ("Chat (20+ unread conversations)", 20), ("Chat", None), (None, None), ("Grok (3 unread conversations)", None),
+])
+def test_chat_count_is_unknown_when_the_link_shows_none(label, count):
+    assert site.unread_chats(label) == count

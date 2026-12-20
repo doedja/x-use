@@ -1,28 +1,25 @@
 """Bounded conversation extraction in fully intercepted native browser pages."""
 
-import html
 import json
 
 import pytest
 
 from xuse.browser.errors import BrowserActionError, BrowserBlocked
-from xuse.browser.page import _SNAPSHOT
+from xuse.browser.site import SNAPSHOT
 from test_messaging_dom import app, native_browser  # noqa: F401
+from x_site import card, embedded, image
 
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 URL = "https://x.com/alice/status/200"
 
 
-def post(identifier, author="alice", text="Visible post", *, before="", after="", attrs=""):
-    return f'''<article data-testid="tweet" {attrs}>
-      {before}<div data-testid="User-Name"><span>{author.title()}</span><span>@{author}</span></div>
-      <a href="/{author}/status/{identifier}"><time datetime="2026-10-09T00:00:00Z">Now</time></a>
-      <div data-testid="tweetText">{html.escape(text)}</div>{after}</article>'''
+def post(identifier, author="alice", text="Visible post", **options):
+    return card(identifier, author, text, name=author.title(), **options)
 
 
 def document(body, script="", outside=""):
-    return '<main data-testid="primaryColumn" id="timeline">' + body + '</main>' + outside + '<script>' + script + '</script>'
+    return '<main id="timeline">' + body + '</main>' + outside + '<script>' + script + '</script>'
 
 
 async def test_exact_focal_and_multi_author_context_keep_unknown_parents(app):
@@ -42,13 +39,13 @@ async def test_unverified_or_ineligible_focal_fails_closed(app, source):
     fake = post("200")
     content, outside, script = post("2000", "bob"), "", ""
     if source == "quote":
-        content += post("201", before='<div data-testid="quoteTweet">' + fake + '</div>')
+        content += post("201", attachments=embedded("200", "alice"))
     elif source == "sidebar":
         outside = '<aside>' + fake + '</aside>'
     elif source == "hidden":
         content += post("200", attrs="hidden")
     elif source == "promoted":
-        content += post("200", after='<span data-testid="promotedIndicator">Ad</span>')
+        content += post("200", part='<span id="_p_-promoted">Ad</span>')
     elif source == "redirect":
         content += fake
         script = "history.replaceState({}, '', '/bob/status/201');"
@@ -58,11 +55,10 @@ async def test_unverified_or_ineligible_focal_fails_closed(app, source):
 
 
 async def test_quote_time_before_primary_does_not_corrupt_focal_or_media(app):
-    quote = '<div data-testid="quoteTweet">' + post("999", "bob", "Quoted text", after='''
-      <div data-testid="tweetPhoto"><img src="https://x.com/quote.jpg" alt="Quoted photo"></div>
-      <video poster="https://x.com/quote-poster.jpg"></video>''') + '</div>'
-    own = '<div data-testid="tweetPhoto"><img src="https://x.com/own.jpg" alt="Own photo"></div>'
-    app.document("/alice/status/200", document(post("200", text="Own text", before=quote, after=own) + post("201")))
+    quote = embedded("999", "bob", "Quoted text", extra=image("https://x.com/quote.jpg", "Quoted photo")
+                     + '<video poster="https://x.com/quote-poster.jpg"></video>')
+    own = image("https://x.com/own.jpg", "Own photo")
+    app.document("/alice/status/200", document(post("200", text="Own text", attachments=quote + own) + post("201")))
     result = await app.adapter.get_thread(URL, 2)
     assert [tweet.tweet_id for tweet in result["tweets"]] == ["200", "201"]
     focal = result["tweets"][0]
@@ -71,8 +67,8 @@ async def test_quote_time_before_primary_does_not_corrupt_focal_or_media(app):
 
 
 async def test_hidden_sidebar_and_promoted_context_are_excluded(app):
-    content = post("200") + post("201", attrs="hidden") + post("202", after='<span data-testid="socialContext">Promoted</span>')
-    content += '<div data-testid="placementTracking">' + post("203") + '</div>'
+    content = post("200") + post("201", attrs="hidden") + post("202", part='<span id="_p_-promoted">Ad</span>')
+    content += post("203", part='<span id="_p_-tombstone">This post is unavailable</span>')
     outside = '<aside>' + post("204") + '</aside>'
     app.document("/alice/status/200", document(content, outside=outside))
     result = await app.adapter.get_thread(URL, 10)
@@ -111,17 +107,17 @@ async def test_late_context_loads_during_bounded_no_growth_wait(app):
 
 
 async def test_media_only_card_has_image_and_video_metadata(app):
-    media = '''<div data-testid="tweetPhoto"><img src="https://x.com/image.jpg" alt="A diagram"></div>
+    media = image("https://x.com/image.jpg", "A diagram") + '''
       <video poster="https://x.com/poster.jpg" src="https://x.com/clip.mp4" aria-label="Demo video"></video>
       <video src="blob:https://x.com/example" poster="https://x.com/blob-poster.jpg"></video>'''
-    app.document("/alice/status/200", document(post("200", text="", after=media)))
+    app.document("/alice/status/200", document(post("200", text="", attachments=media)))
     result = await app.adapter.get_thread(URL, 1)
     focal = result["tweets"][0]
     assert focal.text_content == ""
     assert [(item.type, str(item.url)) for item in focal.media] == [
         ("image", "https://x.com/image.jpg"), ("video", "https://x.com/poster.jpg"),
         ("video", "https://x.com/blob-poster.jpg")]
-    snapshot = await app.page.get_by_test_id("tweet").evaluate(_SNAPSHOT)
+    snapshot = await app.page.get_by_role("article").first.evaluate(SNAPSHOT)
     assert snapshot["media"][1]["poster_url"] == "https://x.com/poster.jpg"
     assert snapshot["media"][1]["source_url"] == "https://x.com/clip.mp4"
     assert snapshot["media"][2]["source_url"] is None
@@ -159,7 +155,7 @@ async def test_initial_challenge_propagates_without_reading(app):
 
 async def test_continuous_growth_still_stops_at_scroll_bound(app):
     template = post("__ID__", "bob")
-    script = "let identifier=201; window.addEventListener('wheel', () => document.querySelector('#timeline').insertAdjacentHTML('beforeend', " + json.dumps(template) + ".replace('__ID__', String(identifier++))));"
+    script = "let identifier=201; window.addEventListener('wheel', () => document.querySelector('#timeline').insertAdjacentHTML('beforeend', " + json.dumps(template) + ".replaceAll('__ID__', String(identifier++))));"
     app.document("/alice/status/200", document(post("200"), script))
     result = await app.adapter.get_thread(URL, 50)
     assert result["stop_reason"] == "scroll_bound" and result["partial"]
@@ -168,7 +164,7 @@ async def test_continuous_growth_still_stops_at_scroll_bound(app):
 
 
 async def test_displayed_reply_handles_and_untrusted_parent_attributes_are_not_edges(app):
-    context = post("201", "bob", before='<div>Replying to <a href="/alice">@alice</a></div>', attrs='data-parent-tweet-id="200"')
+    context = post("201", "bob", part='<div id="_p_-reply">Replying to <a href="/alice">@alice</a></div>', attrs='data-parent-tweet-id="200"')
     app.document("/alice/status/200", document(post("200") + context))
     result = await app.adapter.get_thread(URL, 2)
     assert result["entries"][1]["relation"] == "visible_context"

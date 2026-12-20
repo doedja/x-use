@@ -70,7 +70,7 @@ class Node:
             else node.text == text if exact else text in node.text
         ))
 
-    def get_by_role(self, role, name=None):
+    def get_by_role(self, role, name=None, exact=False):
         def matches(node):
             value = node.attrs.get("aria-label", node.text)
             if node.attrs.get("role") != role:
@@ -116,6 +116,11 @@ class Node:
     async def wait_for(self, state, timeout):
         if self.visible != (state == "visible"):
             raise RuntimeError("fixture timeout")
+
+
+def inbox_region(node):
+    node.attrs.update({"role": "region", "aria-label": "Inbox"})
+    return {"inbox": [node]}
 
 
 class Page(Node):
@@ -208,7 +213,7 @@ async def test_inbox_rows_are_visible_partial_and_deduplicated():
     hidden = Node("Hidden", {"href": "/messages/30-40"}, visible=False)
     evil = Node("Bad URL", {"href": "https://evil.example/messages/50-60"})
     root = Node(children={'[data-testid="conversation"]': [row, row, hidden, evil]})
-    browser = Browser(Page(children={'[data-testid="DMInbox"]': [root]}))
+    browser = Browser(Page(children={**inbox_region(root)}))
     result = await browser.get_inbox()
     assert result["count"] == 1
     assert result["partial"] is True
@@ -231,7 +236,7 @@ async def test_empty_inbox_requires_explicit_empty_state():
     result = await browser.get_inbox()
     assert result["empty"] is True
     assert result["conversations"] == []
-    drift = Browser(Page(children={'[data-testid="DMInbox"]': [Node()]}))
+    drift = Browser(Page(children={**inbox_region(Node())}))
     with pytest.raises(BrowserActionError) as exc:
         await drift.get_inbox()
     assert exc.value.reason == "unsupported_dom"
@@ -242,7 +247,7 @@ async def test_search_matches_only_rendered_conversation_summaries():
     rows = [Node("Alice\nHello there", {"href": "/messages/10-20"}),
             Node("Bob\nOther message", {"href": "/messages/10-30"})]
     root = Node(children={'[data-testid="conversation"]': rows})
-    browser = Browser(Page(children={'[data-testid="DMInbox"]': [root]}))
+    browser = Browser(Page(children={**inbox_region(root)}))
     result = await browser.search_conversations("HELLO")
     assert [row["conversation_id"] for row in result["conversations"]] == ["10-20"]
     assert result["search_scope"] == "visible_conversation_summaries"
@@ -615,7 +620,7 @@ async def test_unlock_success_requires_pin_gate_disappear_and_actual_inbox():
     button = Node("Unlock", {"role": "button"}, on_click=unlock)
     browser = Browser(Page(children={
         'input[type="password"][inputmode="numeric"]': [pin], "button": [button],
-        '[data-testid="DMInbox"]': [inbox],
+        **inbox_region(inbox),
     }))
     result = await browser.unlock_messages("1234")
     assert result == {"success": True, "action": "unlock_messages", "status": "confirmed", "source": "browser_dom"}
@@ -896,7 +901,7 @@ async def test_pin_container_four_digit_boxes_auto_submit_and_leave_pin_route():
     page.children = {
         '[data-testid="pin-code-input-container"]': [container],
         '[data-testid="pin-forgot-pin"]': [forgot],
-        '[data-testid="DMInbox"]': [inbox],
+        **inbox_region(inbox),
     }
 
     async def fill_digit(node, value):
@@ -940,7 +945,7 @@ async def test_pin_container_single_input_submits_and_leaves_pin_route():
     page.children = {
         '[data-testid="pin-code-input-container"]': [container],
         "button": [forgot, submit],
-        '[data-testid="DMInbox"]': [inbox],
+        **inbox_region(inbox),
     }
 
     browser = Browser(page)
@@ -995,7 +1000,7 @@ async def test_pin_container_accepts_hidden_input_and_contenteditable_cells_and_
     container = Node(attrs={"data-testid": "pin-code-input-container"}, children={"input": [hidden_input]})
     page.children = {
         '[data-testid="pin-code-input-container"]': [container],
-        '[data-testid="DMInbox"]': [inbox],
+        **inbox_region(inbox),
     }
 
     async def fill_hidden(value):
@@ -1017,7 +1022,7 @@ async def test_pin_container_accepts_hidden_input_and_contenteditable_cells_and_
     container2 = Node(attrs={"data-testid": "pin-code-input-container"}, children={"[contenteditable]": cells})
     page2.children = {
         '[data-testid="pin-code-input-container"]': [container2],
-        '[data-testid="DMInbox"]': [inbox2],
+        **inbox_region(inbox2),
     }
 
     async def fill_cell(node, value):
@@ -1057,7 +1062,7 @@ async def test_pin_container_accepts_hidden_input_and_contenteditable_cells_and_
     page4.children = {
         '[data-testid="pin-code-input-container"]': [container4],
         '[data-testid="pin-title"]': [title4],
-        '[data-testid="DMInbox"]': [inbox4],
+        **inbox_region(inbox4),
     }
 
     async def fill_hidden4(value):

@@ -18,6 +18,7 @@ import pytest_asyncio
 
 from xuse.browser.errors import BrowserActionError, BrowserBlocked
 from xuse.browser.page import XBrowser
+from x_site import account_menu
 
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
@@ -65,6 +66,7 @@ class FixtureApp:
         self.requests = []
         self.adapter = XBrowser(page)
         self.adapter.messaging_timeout_ms = 600
+        self.adapter.page_ready_timeout_ms = 1500
         self.adapter.messaging_confirmation_timeout_ms = 600
 
     async def intercept(self, route):
@@ -85,8 +87,7 @@ class FixtureApp:
 
     def document(self, path, body):
         self.documents[path] = (
-            '<!doctype html><meta charset="utf-8"><title>Offline inbox fixture</title>'
-            '<button data-testid="SideNav_AccountSwitcher_Button">Account</button>'
+            '<!doctype html><meta charset="utf-8"><title>Offline inbox fixture</title>' + account_menu() +
             '<style>[hidden]{display:none!important} textarea{display:block;width:350px;height:90px} '
             '[contenteditable]{display:block;white-space:pre-wrap;min-height:90px;width:350px} '
             '.message-body{white-space:pre-wrap}</style>' + body
@@ -165,13 +166,13 @@ def conversation(*, existing=None, modern=False, editable=False, behavior="appen
 
 async def open_legacy_inbox(app):
     """Numeric IDs use legacy routing only after that inbox is observed."""
-    app.document("/messages", '''<main><section data-testid="DMInbox">
+    app.document("/messages", '''<main><section role="region" aria-label="Inbox">
       <a href="/messages/10-20">Fixture conversation</a></section></main>''')
     await app.page.goto("https://x.com/messages")
 
 
 async def test_native_inbox_limits_visibility_dedupe_and_unread_states(app):
-    app.document("/messages", '''<main><div data-testid="DMInbox">
+    app.document("/messages", '''<main><div role="region" aria-label="Inbox">
       <a data-testid="conversation" href="/messages/10-20" data-unread="true">Alice</a>
       <a data-testid="conversation" href="/messages/10-20" data-unread="true">Duplicate</a>
       <a data-testid="conversation" href="/messages/10-30" data-unread="false">Bob</a>
@@ -188,7 +189,7 @@ async def test_native_inbox_limits_visibility_dedupe_and_unread_states(app):
 
 
 async def test_native_unread_badge_hidden_badge_and_preview_word_are_distinguished(app):
-    app.document("/messages", '''<div data-testid="DMInbox">
+    app.document("/messages", '''<div role="region" aria-label="Inbox">
       <a data-testid="conversation" href="/messages/10-20">Alice<span data-testid="unreadBadge">1</span></a>
       <a data-testid="conversation" href="/messages/10-30">Bob<span data-testid="unreadBadge" hidden>1</span></a>
       <a data-testid="conversation" href="/messages/10-40">How do I mark unread?</a></div>''')
@@ -197,7 +198,7 @@ async def test_native_unread_badge_hidden_badge_and_preview_word_are_distinguish
 
 
 async def test_native_explicit_unread_accessibility_and_conflicting_flags_are_distinguished(app):
-    app.document("/messages", '''<div data-testid="DMInbox">
+    app.document("/messages", '''<div role="region" aria-label="Inbox">
       <a data-testid="conversation" href="/messages/10-20" aria-label="Unread conversation">Alice</a>
       <a data-testid="conversation" href="/messages/10-30" data-unread="false"><span data-testid="unreadBadge">1</span>Bob</a>
       </div>''')
@@ -206,7 +207,7 @@ async def test_native_explicit_unread_accessibility_and_conflicting_flags_are_di
 
 
 async def test_native_search_is_local_case_insensitive_and_no_match_is_partial(app):
-    app.document("/messages", '<div data-testid="DMInbox"><a data-testid="conversation" href="/messages/10-20">Alice: Hello there</a></div>')
+    app.document("/messages", '<div role="region" aria-label="Inbox"><a data-testid="conversation" href="/messages/10-20">Alice: Hello there</a></div>')
     result = await app.adapter.search_conversations(" HELLO ")
     assert result["count"] == 1 and result["search_scope"] == "visible_conversation_summaries"
     absent = await app.adapter.search_conversations("not present")
@@ -221,13 +222,13 @@ async def test_native_modern_chat_route_uses_allowlisted_visible_links(app):
 
 
 async def test_native_delayed_inbox_hydration_waits_for_rows_not_empty_shell(app):
-    app.document("/messages", '''<main><div data-testid="DMInbox" id="inbox"></div></main>
+    app.document("/messages", '''<main><div role="region" aria-label="Inbox" id="inbox"></div></main>
       <script>setTimeout(()=>{document.querySelector('#inbox').innerHTML='<a data-testid="conversation" href="/messages/10-20">Alice</a>';},80);</script>''')
     assert (await app.adapter.get_inbox())["count"] == 1
 
 
 @pytest.mark.parametrize("body,reason", [
-    ('<main><div data-testid="DMInbox"></div></main>', "unsupported_dom"),
+    ('<main><div role="region" aria-label="Inbox"></div></main>', "unsupported_dom"),
     ('<main><div role="progressbar">Loading chat</div></main>', "unsupported_dom"),
     ('<main><p>Unknown chat layout</p></main>', "unsupported_dom"),
 ])
@@ -239,12 +240,12 @@ async def test_native_unknown_or_loading_chat_is_not_reported_as_empty(app, body
 
 
 async def test_native_empty_inbox_requires_explicit_empty_state(app):
-    app.document("/messages", '<main><div data-testid="DMInbox">Your inbox is empty</div></main>')
+    app.document("/messages", '<main><div role="region" aria-label="Inbox">Your inbox is empty</div></main>')
     assert (await app.adapter.get_inbox())["empty"] is True
 
 
 async def test_native_multiple_inbox_panels_do_not_merge_conversation_summaries(app):
-    app.document("/messages", '<main><div data-testid="DMInbox"><a data-testid="conversation" href="/messages/10-20">Alice</a></div><div data-testid="DMInbox"><a data-testid="conversation" href="/messages/10-30">Bob</a></div></main>')
+    app.document("/messages", '<main><div role="region" aria-label="Inbox"><a data-testid="conversation" href="/messages/10-20">Alice</a></div><div role="region" aria-label="Inbox"><a data-testid="conversation" href="/messages/10-30">Bob</a></div></main>')
     with pytest.raises(BrowserActionError) as exc:
         await app.adapter.get_inbox()
     assert exc.value.reason == "unsupported_dom"
@@ -446,7 +447,7 @@ def recipient_modal(*, wrong_header=False, duplicate=False):
     duplicate_row = '<div data-testid="UserCell">@alice</div>' if duplicate else ""
     chat_js = json.dumps(conversation(header=header)).replace("</script>", r"<\/script>")
     # The fixture's JavaScript implements local modal state, not adapter code.
-    return f'''<main><div data-testid="DMInbox">Your inbox is empty</div>
+    return f'''<main><div role="region" aria-label="Inbox">Your inbox is empty</div>
       <button data-testid="NewDM_Button">New message</button><div id="modal"></div></main>
       <script>document.querySelector('[data-testid="NewDM_Button"]').onclick=()=>setTimeout(()=>{{
         document.querySelector('#modal').innerHTML='<div role="dialog"><input data-testid="searchPeople" placeholder="Search people"><div data-testid="UserCell" id="exact">@alice</div><div data-testid="UserCell">@alice_other</div>{duplicate_row}<button id="next" disabled>Next</button></div>';
@@ -478,7 +479,7 @@ async def test_native_profile_recipient_reuses_exact_current_chat_without_reload
 
 async def test_native_handle_recipient_does_not_reuse_a_group_containing_that_handle(app):
     app.document("/messages/10-20", conversation(header="<span>@alice</span><span>@bob</span>"))
-    app.document("/i/chat", '<main><div data-testid="DMInbox">Your inbox is empty</div></main>')
+    app.document("/i/chat", '<main><div role="region" aria-label="Inbox">Your inbox is empty</div></main>')
     app.document("/alice", '<div data-testid="UserName">@bob</div><button data-testid="sendDMFromProfile" aria-label="Message">Message</button>')
     await app.page.goto("https://x.com/messages/10-20")
     with pytest.raises(BrowserActionError) as exc:
@@ -517,7 +518,7 @@ def pin_screen(*, valid=True, delay=False, disabled=False, challenge=False):
     else:
         body = '<main>Enter your PIN' + contents + '</main>'
         mount = "attach();"
-    target = '<main>Verify you are human</main>' if challenge else '<main><div data-testid="DMInbox">Your inbox is empty</div></main>'
+    target = '<main>Verify you are human</main>' if challenge else '<main><div role="region" aria-label="Inbox">Your inbox is empty</div></main>'
     return body + f'''<script>window.unlockClicks=0;document.documentElement.dataset.unlockClicks='0';function attach(){{
       document.querySelector('#unlock').onclick=()=>{{window.unlockClicks++;document.documentElement.dataset.unlockClicks=String(window.unlockClicks);
         if ({str(valid).lower()} && document.querySelector('input').value==='1234') setTimeout(()=>document.body.innerHTML={repr(target)},80);
@@ -561,7 +562,7 @@ def segmented_passcode_screen(*, valid=True, disabled=False, wrong_focus=False, 
     if duplicate:
         fields += '<input type="text" inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit 1 of 4">'
     content = '<main><h1>Enter Passcode</h1><p>Your passcode is required to recover your encryption keys.</p>' + fields + '<button id="forgot">Forgot passcode</button><p role="alert" id="error"></p></main>'
-    unlocked = unlocked_html or ('<main>Unknown unlocked UI</main>' if unknown_after else '<main><div data-testid="DMInbox">Your inbox is empty</div></main>')
+    unlocked = unlocked_html or ('<main>Unknown unlocked UI</main>' if unknown_after else '<main><div role="region" aria-label="Inbox">Your inbox is empty</div></main>')
     return '<input id="unrelated" aria-label="Search" value="Human search"><div data-testid="xchatEmbedRoute" id="embed"></div>' + f'''<script>
       const shadow=document.querySelector('#embed').attachShadow({{mode:'open'}});
       shadow.innerHTML={json.dumps(content)};
@@ -625,7 +626,7 @@ async def test_native_observed_shadow_passcode_requires_exact_length_and_existin
 
 
 async def test_native_chat_unlock_inbox_search_and_repeated_thread_reads_preserve_spa_without_reload(app):
-    unlocked = '''<main><section data-testid="dm-inbox-panel">
+    unlocked = '''<main><section role="region" aria-label="Inbox" data-testid="dm-inbox-panel">
       <a href="/i/chat/fixture_A">Alice</a><a href="/i/chat/fixture_B">Bob</a>
       </section><section data-testid="dm-conversation-panel">Start a conversation</section></main>'''
     thread = '<header data-testid="dm-conversation-header">@alice</header>' + entry("Visible history", "first", direction="incoming", modern=True) + '<textarea data-testid="dm-composer-textarea"></textarea>'
@@ -701,7 +702,7 @@ def pin_container_recovery_screen(
         '<button type="button" data-testid="pin-forgot-pin" id="forgot">Forgot PIN?</button>'
         '<p role="alert" data-testid="pin-error" id="error"></p></main>'
     )
-    unlocked = '<main><section data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
+    unlocked = '<main><section role="region" aria-label="Inbox" data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
     return (
         '<nav><a data-testid="AppTabBar_Home_Link" href="/home">Home</a>'
         '<a data-testid="AppTabBar_DirectMessage_Link" href="/i/chat">Chat</a>'
@@ -897,7 +898,7 @@ async def test_native_pin_container_attached_not_visible_with_overlay_unlocks(ap
         '</div>'
         '<button type="button" data-testid="pin-forgot-pin" id="forgot">Forgot PIN?</button></main>'
     )
-    unlocked = '<main><section data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
+    unlocked = '<main><section role="region" aria-label="Inbox" data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
     body = (
         '<input id="unrelated" aria-label="Search" value="Human search">'
         '<div data-testid="xchatEmbedRoute" id="embed"></div>'
@@ -989,7 +990,7 @@ async def test_native_pin_container_react_key_only_single_input_with_digit_aria_
         '</div>'
         '<button type="button" data-testid="pin-forgot-pin" id="forgot">Forgot PIN?</button></main>'
     )
-    unlocked = '<main><section data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
+    unlocked = '<main><section role="region" aria-label="Inbox" data-testid="dm-inbox-panel"><a href="/i/chat/fixture_A">Alice</a></section></main>'
     body = (
         '<input id="unrelated" aria-label="Search" value="Human search">'
         '<div data-testid="xchatEmbedRoute" id="embed"></div>'
@@ -1108,7 +1109,7 @@ async def test_native_pin_container_error_shown_fails_fast_with_post_type_diagno
 
 
 async def test_native_already_unlocked_inbox_is_idempotent_with_observed_ready_state(app):
-    app.document("/messages", '<main><div data-testid="DMInbox">Your inbox is empty</div></main>')
+    app.document("/messages", '<main><div role="region" aria-label="Inbox">Your inbox is empty</div></main>')
     result = await app.adapter.unlock_messages("1234")
     assert result["success"] and result["status"] == "already_unlocked"
 

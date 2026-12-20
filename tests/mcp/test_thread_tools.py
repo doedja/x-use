@@ -422,6 +422,7 @@ async def test_native_intercepted_thread_with_reply_media(thread_server, tmp_pat
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "browser"))
     from test_messaging_dom import FixtureApp
     from test_post_dom import nested_reply_document, SOURCE_TEXT
+    from x_site import compose_window, notices
 
     if driver not in {"patchright", "playwright"}:
         pytest.fail("Unsupported offline browser-test driver.")
@@ -451,22 +452,9 @@ async def test_native_intercepted_thread_with_reply_media(thread_server, tmp_pat
             sends = []
             await page.expose_function("recordThreadSend", lambda kind: sends.append(kind))
             await context.route("**/*", app.intercept)
-            app.document("/compose/tweet", '''
-                <div role="dialog"><div contenteditable="true" data-testid="tweetTextarea_0"></div>
-                <button data-testid="tweetButton" onclick="
-                    window.recordThreadSend('post'); this.closest('[role=dialog]').remove();
-                    const toast=document.createElement('div'); toast.dataset.testid='toast';
-                    toast.innerHTML='Your post was sent <a href=/person/status/123>View</a>';
-                    document.body.appendChild(toast);">Post</button></div>
-            ''')
-            reply_document = nested_reply_document().replace(
-                "document.documentElement.dataset.sendClicks='1';",
-                "window.recordThreadSend('reply'); document.documentElement.dataset.sendClicks='1';")
-            upload = '''<input type="file" multiple onchange="
-                document.documentElement.dataset.uploadCount=String(this.files.length);
-                document.querySelector('[data-testid=attachments]').hidden=false;">
-                <div data-testid="attachments" hidden>Photo preview</div>'''
-            app.document("/person/status/123", reply_document.replace('<div data-testid="toolBar">', upload + '<div data-testid="toolBar">'))
+            app.document("/compose/post", "<main></main>" + notices() + compose_window(
+                sent_path="/person/status/123", on_send="window.recordThreadSend('post');"))
+            app.document("/person/status/123", nested_reply_document(on_send="window.recordThreadSend('reply');"))
             _, ctx, now = thread_server
             ctx.session_pool.browser = app.adapter
             ctx.session_pool.backend = driver

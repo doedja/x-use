@@ -27,7 +27,7 @@ class BrowserActionError(SessionError):
 
 _REASONS = frozenset({
     "session_unavailable", "pool_closed", "unknown_account", "inactive_account",
-    "account_in_use", "session_limit", "invalid_cookies", "missing_cookies",
+    "account_in_use", "account_mismatch", "session_limit", "invalid_cookies", "missing_cookies",
     "expired_credentials", "invalid_proxy", "browser_unavailable", "startup_timeout",
     "startup_failed", "navigation_failed", "invalid_url", "external_redirect",
     "login_required", "challenge", "rate_limited", "pin_required", "account_restricted",

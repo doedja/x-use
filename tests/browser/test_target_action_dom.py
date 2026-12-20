@@ -1,18 +1,19 @@
 ﻿"""Native engagement controls remain bound to the verified primary post."""
 import pytest
 
+import x_site
 from xuse.browser.errors import BrowserActionError
 from test_messaging_dom import app, native_browser  # noqa: F401
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 
-def card(identifier):
-    return f'''<article data-testid="tweet" data-id="{identifier}">
-      <a href="/person/status/{identifier}"><time>Today</time></a>
-      <div data-testid="tweetText">Post {identifier}</div>
-      <button data-testid="like" onclick="document.documentElement.dataset.clicked=this.closest('article').dataset.id;this.dataset.testid='unlike'">Like</button>
-      </article>'''
+LIKE = """<button data-testid="like" onclick="document.documentElement.dataset.clicked=this.closest('[role=article]').dataset.id;this.dataset.testid='unlike'">Like</button>"""
+
+
+def card(identifier, *, controls=LIKE, **options):
+    """A current card with the like button still found by its previous label."""
+    return x_site.card(identifier, controls=controls, attrs=f'data-id="{identifier}"', **options)
 
 
 async def test_read_rechecks_target_after_initial_card_hydration(app):
@@ -42,7 +43,7 @@ async def test_recycled_positional_card_cannot_like_another_post(app):
         result = await original(locator, timeout_ms)
         if not recycled and await result.get_attribute("data-testid") == "like":
             recycled = True
-            await app.page.locator('article[data-testid="tweet"]').first.evaluate("card => card.parentElement.append(card)")
+            await app.page.locator('[role=article]').first.evaluate("card => card.parentElement.append(card)")
         return result
 
     app.adapter._wait_visible = wait_and_recycle
@@ -52,9 +53,7 @@ async def test_recycled_positional_card_cannot_like_another_post(app):
 
 
 async def test_quote_inverse_control_cannot_mark_primary_post_already_liked(app):
-    body = card("123").replace('</article>', '''
-      <div data-testid="quoteTweet"><a href="/other/status/456"><time>Yesterday</time></a>
-      <button data-testid="unlike">Unlike quote</button></div></article>''')
+    body = card("123", attachments=x_site.embedded("456", extra='<button data-testid="unlike">Unlike quote</button>'))
     app.document("/person/status/123", body)
     result = await app.adapter.like("https://x.com/person/status/123")
     assert result["status"] == "confirmed"
@@ -63,10 +62,11 @@ async def test_quote_inverse_control_cannot_mark_primary_post_already_liked(app)
 
 @pytest.mark.parametrize("action", ["like", "retweet", "reply"])
 async def test_quote_controls_cannot_receive_primary_action(app, action):
-    body = card("123").replace('data-testid="like"', 'data-testid="unused"').replace('</article>', f'''
-      <div data-testid="quoteTweet"><a href="/other/status/456"><time>Yesterday</time></a>
-      <button data-testid="{action}" onclick="document.documentElement.dataset.clicked='quote'">Quote control</button>
-      </div></article>''')
+    extra = f'''<div data-engagement-action="{action}"><button data-testid="{action}"
+      onclick="document.documentElement.dataset.clicked='quote'">Quote control</button></div>'''
+    body = card("123", controls="", attachments=x_site.embedded("456", extra=extra)).replace(
+        '<div data-engagement-action="reply"><button type="button"', '<div><button type="button"', 1)
+    assert body.count('data-engagement-action="reply"') == (action == "reply")
     app.document("/person/status/123", body)
     original = app.adapter._wait_visible
 
@@ -88,14 +88,13 @@ async def test_reply_preview_with_multiple_primary_posts_is_not_exact_target_pro
     app.document("/person/status/123", nested_reply_document(ambiguous="preview"))
     with pytest.raises(BrowserActionError):
         await app.adapter.reply("https://x.com/person/status/123", "Reviewed reply")
-    assert await app.page.locator("#reply-text").inner_text() == ""
+    assert await app.page.locator("#reply-modal textarea").input_value() == ""
     assert await app.clicks() == 0
 
 
 async def test_recycled_card_before_repost_confirmation_cannot_submit(app):
-    body = card("123").replace('data-testid="like"', 'data-testid="retweet"').replace(
-        'onclick="document.documentElement.dataset.clicked=this.closest(\'article\').dataset.id;this.dataset.testid=\'unlike\'"',
-        'onclick="document.querySelector(\'[data-testid=retweetConfirm]\').hidden=false"')
+    body = card("123", controls="""<button data-testid="retweet"
+      onclick="document.querySelector('[data-testid=retweetConfirm]').hidden=false">Repost</button>""")
     app.document("/person/status/123", body + card("456") + '''
       <button hidden data-testid="retweetConfirm" onclick="document.documentElement.dataset.clicked='confirmed'">Repost</button>''')
     original = app.adapter._wait_visible
@@ -103,7 +102,7 @@ async def test_recycled_card_before_repost_confirmation_cannot_submit(app):
     async def wait_and_recycle(locator, timeout_ms=10000):
         result = await original(locator, timeout_ms)
         if await result.get_attribute("data-testid") == "retweetConfirm":
-            await app.page.locator('article[data-testid="tweet"]').first.evaluate("card => card.parentElement.append(card)")
+            await app.page.locator('[role=article]').first.evaluate("card => card.parentElement.append(card)")
         return result
 
     app.adapter._wait_visible = wait_and_recycle

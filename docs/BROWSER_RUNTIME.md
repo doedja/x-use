@@ -29,6 +29,7 @@ flowchart TD
 | `xuse/browser/sessions.py` | One Chromium process per server; lazy isolated contexts, bounded capacity, account locks, cancellation cleanup and idle reaping. |
 | `xuse/browser/cookies.py` | Strict X-domain cookie import. Rejects malformed or ambiguous authentication cookies without printing values; unusable optional cookies are skipped and reported by name and rule. |
 | `xuse/browser/page.py` | Native async locators, public profile/feed/search reads, exact post matching, and single-attempt writes with observed evidence. |
+| `xuse/browser/site.py` | Every locator for X's current web client: session, posts, post window, chat start page. A change on X's side is fixed here. English interface only. |
 | `xuse/browser/messaging.py` | Partial visible inbox/history reads, exact recipient checks, one-shot sends and explicit PIN unlock. |
 | `xuse/browser/analytics.py` | Verified owner analytics availability through the observed Creator Studio UI; the Premium gate returns no fabricated metrics. |
 | `xuse/mcp/browser_bridge.py` | Common policy boundary for direct actions, approved drafts and queue executors. |

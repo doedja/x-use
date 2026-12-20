@@ -27,16 +27,15 @@ from pathlib import Path
 
 FIXTURE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>Local browser fixture</title></head><body>
-<button data-testid="SideNav_AccountSwitcher_Button">Fixture account</button>
-<main><article data-testid="tweet">
-  <div data-testid="User-Name"><span>Fixture Person</span><span>@fixture</span></div>
-  <a href="/fixture/status/1234"><time datetime="2026-01-01T12:00:00Z">Today</time></a>
-  <div data-testid="tweetText">Local fixture post #Testing</div>
-  <div role="link"><a href="/quote/status/123"><time>Yesterday</time></a>
-    <div data-testid="tweetText">Embedded quote</div></div>
-  <button data-testid="like" onclick="this.dataset.testid='unlike'">1.2K</button>
-  <a href="/fixture/status/1234/analytics">42</a>
-</article></main>
+<button type="button" aria-label="Account menu"><img alt="@fixture" width="20" height="20">Fixture account</button>
+<main><div role="article" data-navigation-stop data-href="/fixture/status/1234"><article role="none">
+  <div id="_f_-author"><a href="/fixture"><div dir="auto">Fixture Person</div></a><a href="/fixture"><span dir="ltr">@fixture</span></a></div>
+  <a id="_f_-time" href="/fixture/status/1234">8h</a>
+  <div dir="auto"><span id="_f_-text">Local fixture post #Testing</span></div>
+  <div data-slot="embedded-tweet-frame" role="link" data-href="/quote/status/123"><article>
+    <span dir="ltr">@quote</span><div dir="auto">Embedded quote</div></article></div>
+  <div data-engagement-action="like"><button aria-label="1200 Likes. Like" data-testid="like" onclick="this.dataset.testid='unlike'">1k</button></div>
+</article></div></main>
 </body></html>"""
 
 
@@ -259,7 +258,7 @@ async def browser_check(artifacts: Path | None, channel: str | None, driver: str
             await browser.ensure_ready()
             tweet = (await browser.get_tweet("https://x.com/fixture/status/1234"))[0]
             assert tweet.tweet_id == "1234" and tweet.text_content == "Local fixture post #Testing"
-            assert tweet.like_count == 1200 and tweet.view_count == 42
+            assert tweet.like_count == 1200 and tweet.view_count is None
             try:
                 await browser.get_tweet("https://x.com/fixture/status/123")
             except BrowserActionError as error:

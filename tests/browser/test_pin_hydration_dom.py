@@ -9,7 +9,7 @@ pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 def staged_gate(*, route_delay=0, prompt_delay=0, partial=True, missing_last=False,
                 challenge=False, invalid_label=False, valid=True):
-    body = '<section data-testid="dm-inbox-panel">Your inbox is empty</section>'
+    body = '<section role="region" aria-label="Inbox" data-testid="dm-inbox-panel">Your inbox is empty</section>'
     body += segmented_passcode_screen(valid=valid)
     return body + f'''<script>
       const gate=document.querySelector('#embed').shadowRoot;
@@ -76,7 +76,7 @@ async def test_hydrated_gate_wrong_pin_is_attempted_once_and_cleared(app):
 
 
 async def test_empty_inbox_shell_waits_for_actual_ready_state(app):
-    app.document("/i/chat", '''<main><div data-testid="DMInbox" id="mount">Loading inbox</div></main>
+    app.document("/i/chat", '''<main><div role="region" aria-label="Inbox" id="mount">Loading inbox</div></main>
       <script>setTimeout(()=>document.querySelector('#mount').textContent='Your inbox is empty',200);</script>''')
     result = await app.adapter.unlock_messages("1234")
     assert result["status"] == "already_unlocked"
